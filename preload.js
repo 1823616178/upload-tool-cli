@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 检测所有工具版本
   checkVersions: () => ipcRenderer.invoke('check-versions'),
 
+  // 检测单个工具版本
+  checkVersion: (toolId) => ipcRenderer.invoke('check-version', toolId),
+
   // 更新单个工具
   updateTool: (toolId) => ipcRenderer.invoke('update-tool', toolId),
 

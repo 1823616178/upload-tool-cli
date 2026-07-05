@@ -99,6 +99,9 @@ function sendLog(type, toolId, message) {
   }
 }
 
+// 版本检测子进程超时时间（毫秒）
+const CHECK_TIMEOUT = 30000;
+
 // 执行命令并返回输出字符串
 function execCommand(command, args = [], options = {}) {
   return new Promise((resolve, reject) => {
@@ -112,6 +115,16 @@ function execCommand(command, args = [], options = {}) {
 
     let stdout = '';
     let stderr = '';
+    let settled = false;
+
+    // 超时保护：避免子进程卡住导致 Promise 永远不结束
+    const timeoutMs = options.timeout || CHECK_TIMEOUT;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`命令执行超时（${timeoutMs / 1000}s）`));
+    }, timeoutMs);
 
     child.stdout.on('data', (data) => {
       stdout += data.toString();
@@ -124,10 +137,16 @@ function execCommand(command, args = [], options = {}) {
     });
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       reject(err);
     });
 
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code !== 0 && !options.ignoreError) {
         reject(new Error(stderr || stdout || `exit code ${code}`));
       } else {
@@ -137,14 +156,22 @@ function execCommand(command, args = [], options = {}) {
   });
 }
 
+// 从版本输出中提取纯语义化版本号（部分 CLI 会在版本号前后附带工具名等文字，如
+// "2.1.201 (Claude Code)" 或 "codex-cli 0.142.5"，需要先提纯再比较，否则永远判定为不相等）
+function extractVersionNumber(text) {
+  if (!text) return null;
+  const match = text.match(/\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.-]+)?/);
+  return match ? match[0] : text.trim();
+}
+
 // 检测单个工具的本地版本
 async function checkLocalVersion(tool) {
   try {
     const output = await execCommand(tool.cmd, [tool.versionArg], { shell: true });
     const version = output.split(/\r?\n/)[0].trim();
-    return { installed: true, version };
+    return { installed: true, version, normalizedVersion: extractVersionNumber(version) };
   } catch (err) {
-    return { installed: false, version: null, error: err.message };
+    return { installed: false, version: null, normalizedVersion: null, error: err.message };
   }
 }
 
@@ -161,25 +188,35 @@ async function checkLatestVersion(tool) {
 // IPC: 获取工具配置
 ipcMain.handle('get-tools', () => TOOLS);
 
-// IPC: 批量检测版本
+// 检测单个工具（本地版本与远端版本并行）
+async function checkTool(tool) {
+  sendLog('info', tool.id, `正在检测 ${tool.name} ...`);
+  const [local, remote] = await Promise.all([
+    checkLocalVersion(tool),
+    checkLatestVersion(tool)
+  ]);
+  const result = {
+    ...tool,
+    installed: local.installed,
+    currentVersion: local.version,
+    latestVersion: remote.latest,
+    error: local.error || remote.error,
+    needsUpdate: !!(local.installed && local.normalizedVersion && remote.latest && local.normalizedVersion !== remote.latest)
+  };
+  sendLog('success', tool.id, `${tool.name}: ${local.installed ? local.version : '未安装'} -> ${remote.latest || '检测失败'}`);
+  return result;
+}
+
+// IPC: 批量检测版本（所有工具并行）
 ipcMain.handle('check-versions', async () => {
-  const results = [];
-  for (const tool of TOOLS) {
-    sendLog('info', tool.id, `正在检测 ${tool.name} ...`);
-    const local = await checkLocalVersion(tool);
-    const remote = await checkLatestVersion(tool);
-    const result = {
-      ...tool,
-      installed: local.installed,
-      currentVersion: local.version,
-      latestVersion: remote.latest,
-      error: local.error || remote.error,
-      needsUpdate: !!(local.installed && local.version && remote.latest && local.version !== remote.latest)
-    };
-    results.push(result);
-    sendLog('success', tool.id, `${tool.name}: ${local.installed ? local.version : '未安装'} -> ${remote.latest || '检测失败'}`);
-  }
-  return results;
+  return Promise.all(TOOLS.map(checkTool));
+});
+
+// IPC: 检测单个工具版本
+ipcMain.handle('check-version', async (event, toolId) => {
+  const tool = TOOLS.find(t => t.id === toolId);
+  if (!tool) throw new Error('未知工具');
+  return checkTool(tool);
 });
 
 // 执行单个工具更新（返回 Promise）
@@ -263,8 +300,18 @@ ipcMain.handle('show-admin-tip', async () => {
   });
 });
 
-// IPC: 打开外部链接
+// IPC: 打开外部链接（仅允许 http/https，避免任意协议被唤起）
 ipcMain.handle('open-external', async (event, url) => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`不允许的协议: ${parsed.protocol}`);
+    }
+  } catch (err) {
+    sendLog('error', 'system', `拒绝打开链接: ${err.message}`);
+    return { success: false, message: err.message };
+  }
   const { shell } = require('electron');
   await shell.openExternal(url);
+  return { success: true };
 });

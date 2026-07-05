@@ -181,10 +181,18 @@ async function updateAll() {
   }
 }
 
-// 刷新单个工具版本（不全部重检）
+// 刷新单个工具版本（只重查该工具，不触发全部重检）
 async function refreshSingleTool(toolId) {
-  // 简单起见，重新全部检测
-  await checkVersions();
+  try {
+    const updated = await window.electronAPI.checkVersion(toolId);
+    const idx = toolsData.findIndex(t => t.id === toolId);
+    if (idx !== -1) {
+      toolsData[idx] = updated;
+    }
+    renderTools();
+  } catch (err) {
+    appendLog('error', toolId, `刷新版本失败: ${err.message}`);
+  }
 }
 
 // 更新 UI 状态
