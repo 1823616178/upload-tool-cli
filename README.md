@@ -10,7 +10,9 @@
 - 彩色状态徽章：最新 / 可更新 / 未安装 / 检测失败
 - 纯终端运行，无需 X11 / Wayland 桌面环境
 
-支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI。
+支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI、Google Antigravity CLI (agy)。
+
+> 注：`agy` 不是 npm 包，通过官方脚本分发。本工具通过查询其 manifest JSON 检测最新版本，更新时执行官方安装脚本（`curl ... | bash`）。
 
 ## 运行要求
 
@@ -49,6 +51,8 @@ sudo npm start
 | `a` | 一键更新所有可更新的工具 |
 | `c` | 清空日志 |
 | `q` | 退出程序 |
+
+> 一键更新目前是**顺序执行**，避免多个 `npm install -g` 同时写全局目录造成锁竞争或符号链接损坏。
 
 启动后会自动检测一次版本。
 
