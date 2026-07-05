@@ -6,7 +6,7 @@
 
 - 自动检测 AI 编程工具最新版本
 - 一键下载并更新安装
-- 支持多种 AI 编程助手（KiMi、Claude、Codex、OpenCode、CodeBuddy 等）
+- 支持多种 AI 编程助手（KiMi、Claude、Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI 等）
 - 简洁直观的桌面端 UI
 
 ## 安装

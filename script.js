@@ -37,7 +37,7 @@ function bindLogListener() {
 // 渲染加载占位
 function renderSkeleton() {
   toolsGrid.innerHTML = '';
-  const names = ['Kimi Code', 'Claude Code', 'OpenAI Codex', 'OpenCode', 'CodeBuddy'];
+  const names = ['Kimi Code', 'Claude Code', 'OpenAI Codex', 'OpenCode', 'CodeBuddy', 'Qwen Code', 'Gemini CLI'];
   for (const name of names) {
     const card = document.createElement('div');
     card.className = 'tool-card';
@@ -46,10 +46,19 @@ function renderSkeleton() {
         <h3 class="tool-name">${name}</h3>
         <span class="tool-status status-not-installed">等待检测</span>
       </div>
-      <div class="version-row"><span>当前版本</span><span class="value">-</span></div>
-      <div class="version-row"><span>最新版本</span><span class="value">-</span></div>
+      <div class="version-info">
+        <div class="version-item">
+          <span class="version-label">当前</span>
+          <span class="version-value">-</span>
+        </div>
+        <span class="version-arrow">→</span>
+        <div class="version-item">
+          <span class="version-label">最新</span>
+          <span class="version-value">-</span>
+        </div>
+      </div>
       <div class="tool-actions">
-        <button class="btn btn-primary" disabled>更新</button>
+        <button class="btn btn-primary btn-sm" disabled>更新</button>
       </div>
     `;
     toolsGrid.appendChild(card);
@@ -70,7 +79,10 @@ function renderTools() {
     let statusText = '未安装';
     let canUpdate = false;
 
-    if (tool.error && !tool.installed) {
+    if (tool.notFound) {
+      statusClass = 'status-not-installed';
+      statusText = '未安装';
+    } else if (tool.error && !tool.installed) {
       statusClass = 'status-error';
       statusText = '检测失败';
     } else if (tool.needsUpdate) {
@@ -91,10 +103,19 @@ function renderTools() {
         <h3 class="tool-name">${tool.name}</h3>
         <span class="tool-status ${statusClass}">${statusText}</span>
       </div>
-      <div class="version-row"><span>当前版本</span><span class="value">${tool.currentVersion || '-'}</span></div>
-      <div class="version-row"><span>最新版本</span><span class="value">${tool.latestVersion || '-'}</span></div>
+      <div class="version-info">
+        <div class="version-item">
+          <span class="version-label">当前</span>
+          <span class="version-value" title="${tool.currentVersion || ''}">${tool.currentVersion || '-'}</span>
+        </div>
+        <span class="version-arrow">→</span>
+        <div class="version-item">
+          <span class="version-label">最新</span>
+          <span class="version-value" title="${tool.latestVersion || ''}">${tool.latestVersion || '-'}</span>
+        </div>
+      </div>
       <div class="tool-actions">
-        <button class="btn btn-primary btn-update" data-id="${tool.id}" ${!canUpdate || isUpdating ? 'disabled' : ''}>
+        <button class="btn btn-primary btn-update btn-sm" data-id="${tool.id}" ${!canUpdate || isUpdating ? 'disabled' : ''}>
           更新
         </button>
       </div>

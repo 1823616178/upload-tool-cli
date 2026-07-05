@@ -47,6 +47,22 @@ const TOOLS = [
     pkg: '@tencent-ai/codebuddy-code',
     versionArg: '--version',
     updateCmd: `npm install -g @tencent-ai/codebuddy-code@latest --registry=${NPM_REGISTRY}`
+  },
+  {
+    id: 'qwen',
+    name: 'Qwen Code',
+    cmd: 'qwen',
+    pkg: '@qwen-code/qwen-code',
+    versionArg: '--version',
+    updateCmd: `npm install -g @qwen-code/qwen-code@latest --registry=${NPM_REGISTRY}`
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    cmd: 'gemini',
+    pkg: '@google/gemini-cli',
+    versionArg: '--version',
+    updateCmd: `npm install -g @google/gemini-cli@latest --registry=${NPM_REGISTRY}`
   }
 ];
 
@@ -140,6 +156,7 @@ function execCommand(command, args = [], options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (err.code === 'ENOENT') err.exitCode = 127;
       reject(err);
     });
 
@@ -148,7 +165,9 @@ function execCommand(command, args = [], options = {}) {
       settled = true;
       clearTimeout(timer);
       if (code !== 0 && !options.ignoreError) {
-        reject(new Error(stderr || stdout || `exit code ${code}`));
+        const err = new Error(stderr || stdout || `exit code ${code}`);
+        err.exitCode = code;
+        reject(err);
       } else {
         resolve(stdout || stderr);
       }
@@ -164,6 +183,17 @@ function extractVersionNumber(text) {
   return match ? match[0] : text.trim();
 }
 
+// 判断命令执行失败是否是"命令不存在"（未安装），而非真正的异常（超时、权限等）
+function isCommandNotFound(err) {
+  if (!err) return false;
+  if (err.exitCode === 127) return true; // ENOENT 或 shell 的标准"命令未找到"退出码
+  const msg = err.message || '';
+  if (os.platform() === 'win32') {
+    return /不是内部或外部命令|不是可运行的程序|is not recognized as an internal or external command/i.test(msg);
+  }
+  return /command not found|不存在该命令/i.test(msg);
+}
+
 // 检测单个工具的本地版本
 async function checkLocalVersion(tool) {
   try {
@@ -171,7 +201,7 @@ async function checkLocalVersion(tool) {
     const version = output.split(/\r?\n/)[0].trim();
     return { installed: true, version, normalizedVersion: extractVersionNumber(version) };
   } catch (err) {
-    return { installed: false, version: null, normalizedVersion: null, error: err.message };
+    return { installed: false, version: null, normalizedVersion: null, notFound: isCommandNotFound(err), error: err.message };
   }
 }
 
@@ -200,6 +230,7 @@ async function checkTool(tool) {
     installed: local.installed,
     currentVersion: local.version,
     latestVersion: remote.latest,
+    notFound: local.notFound,
     error: local.error || remote.error,
     needsUpdate: !!(local.installed && local.normalizedVersion && remote.latest && local.normalizedVersion !== remote.latest)
   };
