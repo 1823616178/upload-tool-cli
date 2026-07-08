@@ -10,12 +10,20 @@
 // 按键说明：
 //   r       检测所有工具版本
 //   ↑ / ↓   在工具列表中上下选择
-//   u       更新当前选中的工具
+//   u       更新/安装当前选中的工具（未安装则安装，可更新则更新）
 //   a       一键更新所有可更新的工具
+//   i       一键安装所有未安装的工具
+//   n       添加自定义工具（npm 包）
+//   x       移除当前选中的自定义工具
+//   m       切换 npm 镜像源
+//   y       一键配置 agyyolo（写入 ~/.bashrc、~/.zshrc）
+//   e       导出日志到文件
 //   c       清空日志
 //   q       退出程序
 
 const blessed = require('blessed');
+const fs = require('fs');
+const path = require('path');
 const core = require('./lib/core');
 
 // =========================================================================
@@ -34,10 +42,13 @@ if (process.getuid() !== 0) {
 // =========================================================================
 // 运行时状态
 // =========================================================================
-let toolsData = [];          // 检测结果数组，与 core.TOOLS 同序
+let toolsData = [];          // 检测结果数组，与 core.getAllTools() 同序
 let isChecking = false;       // 是否正在批量检测（防止重入）
 let isUpdating = false;       // 是否正在更新（防止重入）
 let selectedIndex = 0;        // 当前在表格中选中的工具索引（基于 toolsData）
+let modalOpen = false;        // 是否有弹窗（镜像源选择/添加工具）打开，打开时屏蔽全局快捷键
+let envInfo = { node: null, npm: null, os: null, errors: [] }; // 环境检测结果
+const logLines = [];          // 纯文本日志行（用于导出，不含 blessed 颜色标签）
 
 // =========================================================================
 // 创建屏幕
@@ -60,7 +71,7 @@ const header = blessed.box({
   top: 0,
   left: 0,
   right: 0,
-  height: 3,
+  height: 4,
   border: { type: 'line' },
   style: { border: { fg: 'cyan' }, fg: 'white' },
   tags: true,
@@ -73,7 +84,7 @@ const header = blessed.box({
 // =========================================================================
 const table = blessed.listtable({
   parent: screen,
-  top: 3,
+  top: 4,
   left: 0,
   right: 0,
   bottom: '50%',              // 表格占上半区（日志在下半区）
@@ -105,7 +116,7 @@ const log = blessed.log({
   top: '50%',
   left: 0,
   right: 0,
-  bottom: 1,
+  bottom: 2,
   border: { type: 'line' },
   style: { border: { fg: 'cyan' }, fg: 'white' },
   label: ' 实时日志 ',
@@ -124,9 +135,47 @@ const footer = blessed.box({
   bottom: 0,
   left: 0,
   right: 0,
-  height: 1,
-  content: ' [r] 检测版本  [↑↓] 选择  [u] 更新选中  [a] 一键更新全部  [c] 清空日志  [q] 退出',
+  height: 2,
+  tags: true,
+  content:
+    ' [r] 检测  [↑↓] 选择  [u] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
+    ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志',
   style: { fg: 'gray', bg: 'black' }
+});
+
+// =========================================================================
+// 弹窗组件：镜像源选择列表 / 单行文本输入框
+// 复用同一批组件，用完即隐藏，避免频繁创建销毁
+// =========================================================================
+const registryList = blessed.list({
+  parent: screen,
+  hidden: true,
+  top: 'center',
+  left: 'center',
+  width: '50%',
+  height: core.REGISTRIES.length + 2,
+  border: { type: 'line' },
+  label: ' 选择镜像源（Esc 取消）',
+  tags: true,
+  keys: true,
+  vi: true,
+  mouse: true,
+  style: { border: { fg: 'yellow' }, selected: { bg: 'blue', fg: 'white' } }
+});
+registryList.key(['escape'], () => { closeRegistryList(); });
+
+const promptBox = blessed.prompt({
+  parent: screen,
+  border: { type: 'line' },
+  height: 'shrink',
+  width: '60%',
+  top: 'center',
+  left: 'center',
+  label: ' 输入 ',
+  tags: true,
+  keys: true,
+  vi: true,
+  style: { border: { fg: 'yellow' } }
 });
 
 // =========================================================================
@@ -147,10 +196,13 @@ function escapeTags(s) {
   return String(s).replace(/[{}]/g, '');
 }
 
-// 根据 toolId 查找显示名（system 显示为 SYSTEM）
+// 根据 toolId 查找显示名（system 显示为 SYSTEM），优先在当前已检测的 toolsData 中查找
+// 以便自定义工具也能正确显示名称，找不到再退回 core.getAllTools()
 function getToolName(toolId) {
   if (toolId === 'system') return 'SYSTEM';
-  const t = core.TOOLS.find(x => x.id === toolId);
+  const cached = toolsData.find(x => x.id === toolId);
+  if (cached) return cached.name;
+  const t = core.getAllTools().find(x => x.id === toolId);
   return t ? t.name : toolId.toUpperCase();
 }
 
@@ -164,6 +216,7 @@ function sendLog(type, toolId, message) {
   // 多行消息拆分，每行单独输出
   const lines = String(message).split(/\r?\n/).filter(l => l.trim() !== '');
   for (const line of lines) {
+    logLines.push(`[${time}] ${toolName} ${line}`);
     log.log(`{gray-fg}[${escapeTags(time)}]{/} {${color}-fg}${escapeTags(toolName)}{/} ${escapeTags(line)}`);
   }
   screen.render();
@@ -188,9 +241,10 @@ function renderTools() {
   for (let i = 0; i < toolsData.length; i++) {
     const t = toolsData[i];
     const badge = getStatusBadge(t);
+    const name = t.isCustom ? `${escapeTags(t.name)} {yellow-fg}[自定义]{/}` : escapeTags(t.name);
     rows.push([
       String(i + 1),
-      escapeTags(t.name),
+      name,
       `{${badge.color}-fg}${badge.text}{/}`,
       escapeTags(t.currentVersion || '-'),
       escapeTags(t.latestVersion || '-')
@@ -228,7 +282,9 @@ async function checkVersions() {
   }
 }
 
-// 更新当前选中的工具
+// 更新/安装当前选中的工具
+// 同一条 updateCmd 对"未安装"和"需要更新"两种情况都适用（npm install -g 兼具两种语义），
+// 所以这里不区分安装与更新，只在已是最新版本时跳过。
 async function updateSelected() {
   if (isUpdating) return;
   if (selectedIndex < 0 || selectedIndex >= toolsData.length) {
@@ -236,8 +292,8 @@ async function updateSelected() {
     return;
   }
   const tool = toolsData[selectedIndex];
-  if (!tool.needsUpdate) {
-    sendLog('info', 'system', `${tool.name} 无需更新`);
+  if (tool.installed && !tool.needsUpdate) {
+    sendLog('info', 'system', `${tool.name} 已是最新版本`);
     return;
   }
 
@@ -245,12 +301,12 @@ async function updateSelected() {
   try {
     const result = await core.doUpdateTool(tool.id, sendLog);
     if (!result.success) {
-      sendLog('error', tool.id, result.message || '更新失败');
+      sendLog('error', tool.id, result.message || '操作失败');
     }
-    // 更新完成后重新检测该工具版本
+    // 操作完成后重新检测该工具版本
     await refreshSingleTool(tool.id);
   } catch (err) {
-    sendLog('error', tool.id, `更新异常: ${err.message}`);
+    sendLog('error', tool.id, `操作异常: ${err.message}`);
   } finally {
     isUpdating = false;
   }
@@ -279,10 +335,32 @@ async function updateAll() {
   }
 }
 
+// 一键安装所有未安装（或检测失败）的工具
+async function installAllTools() {
+  if (isUpdating) return;
+  const ids = toolsData.filter(t => !t.installed).map(t => t.id);
+  if (ids.length === 0) {
+    sendLog('info', 'system', '没有需要安装的工具');
+    return;
+  }
+
+  isUpdating = true;
+  sendLog('start', 'system', `开始一键安装 ${ids.length} 个工具...`);
+  try {
+    await core.updateAllTools(ids, sendLog);
+    sendLog('success', 'system', '全部安装任务执行完毕');
+  } catch (err) {
+    sendLog('error', 'system', `一键安装异常: ${err.message}`);
+  } finally {
+    isUpdating = false;
+    await checkVersions();
+  }
+}
+
 // 重新检测单个工具版本（更新完成后调用，只刷新这一项）
 async function refreshSingleTool(toolId) {
   try {
-    const tool = core.TOOLS.find(t => t.id === toolId);
+    const tool = core.getAllTools().find(t => t.id === toolId);
     if (!tool) return;
     const updated = await core.checkTool(tool, sendLog);
     const idx = toolsData.findIndex(t => t.id === toolId);
@@ -296,16 +374,161 @@ async function refreshSingleTool(toolId) {
 // 清空日志
 function clearLog() {
   log.setContent('');
+  logLines.length = 0;
   screen.render();
 }
 
+// 导出日志到当前工作目录下的文本文件
+function exportLog() {
+  if (logLines.length === 0) {
+    sendLog('info', 'system', '当前没有日志可导出');
+    return;
+  }
+  const fileName = `ai-tool-updater-log-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+  const filePath = path.join(process.cwd(), fileName);
+  try {
+    fs.writeFileSync(filePath, logLines.join('\n') + '\n', 'utf-8');
+    sendLog('success', 'system', `日志已导出到: ${filePath}`);
+  } catch (err) {
+    sendLog('error', 'system', `导出失败: ${err.message}`);
+  }
+}
+
 // =========================================================================
-// 全局按键绑定
+// 环境信息 / 镜像源 —— 头部展示
 // =========================================================================
-screen.key(['r', 'R'], () => { checkVersions(); });
-screen.key(['u', 'U'], () => { updateSelected(); });
-screen.key(['a', 'A'], () => { updateAll(); });
-screen.key(['c', 'C'], () => { clearLog(); });
+function updateHeaderInfo() {
+  const registry = core.REGISTRIES.find(r => r.url === core.getCurrentRegistry());
+  const registryName = registry ? registry.name : core.getCurrentRegistry();
+  header.setContent(
+    ' {bold}AI Code Tool Updater{/}  |  检测并更新 AI 编程 CLI 工具  |  {green-fg}[ROOT]{/}\n' +
+    ` 镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`
+  );
+  screen.render();
+}
+
+async function loadEnvironmentInfo() {
+  try {
+    envInfo = await core.checkEnvironment();
+    if (envInfo.errors && envInfo.errors.length > 0) {
+      sendLog('error', 'system', `环境异常: ${envInfo.errors.join('; ')}`);
+    }
+  } catch (err) {
+    sendLog('error', 'system', `环境检测失败: ${err.message}`);
+  } finally {
+    updateHeaderInfo();
+  }
+}
+
+// =========================================================================
+// 弹窗辅助：单行文本输入（基于 blessed.prompt）
+// =========================================================================
+function promptInput(label, initial) {
+  return new Promise((resolve) => {
+    modalOpen = true;
+    promptBox.input(label, initial || '', (err, value) => {
+      modalOpen = false;
+      table.focus();
+      screen.render();
+      resolve(err ? null : (value || '').trim());
+    });
+  });
+}
+
+// 切换镜像源
+function closeRegistryList() {
+  registryList.hide();
+  modalOpen = false;
+  table.focus();
+  screen.render();
+}
+
+function openRegistryPicker() {
+  if (modalOpen) return;
+  modalOpen = true;
+  const current = core.getCurrentRegistry();
+  const items = core.REGISTRIES.map(r => `${r.name}${r.url === current ? '  {green-fg}(当前){/}' : ''}`);
+  registryList.setItems(items);
+  registryList.show();
+  registryList.focus();
+  screen.render();
+
+  // 每次打开都重新绑定，避免上次未触发的 select 监听堆积重复执行
+  registryList.removeAllListeners('select');
+  registryList.once('select', (item, index) => {
+    const reg = core.REGISTRIES[index];
+    closeRegistryList();
+    if (!reg) return;
+    core.setRegistry(reg.url);
+    sendLog('info', 'system', `镜像源已切换为: ${reg.name}`);
+    updateHeaderInfo();
+  });
+}
+
+// 添加自定义工具（依次询问名称 / 包名 / 命令 / 版本参数）
+async function addCustomToolFlow() {
+  if (modalOpen) return;
+  const name = await promptInput('工具名称:', '');
+  if (!name) return;
+  const pkg = await promptInput('npm 包名:', '');
+  if (!pkg) return;
+  const cmd = await promptInput('CLI 命令名:', '');
+  if (!cmd) return;
+  const versionArgInput = await promptInput('版本参数 (默认 --version):', '--version');
+  const versionArg = versionArgInput || '--version';
+
+  const tool = core.addCustomTool({ name, pkg, cmd, versionArg });
+  sendLog('success', 'system', `已添加自定义工具: ${tool.name}`);
+  await checkVersions();
+}
+
+// 移除当前选中的自定义工具（内置工具不可移除）
+async function removeSelectedCustomTool() {
+  if (selectedIndex < 0 || selectedIndex >= toolsData.length) {
+    sendLog('error', 'system', '请先选择一个工具');
+    return;
+  }
+  const tool = toolsData[selectedIndex];
+  if (!tool.isCustom) {
+    sendLog('error', 'system', '内置工具不可移除，仅可移除自定义工具');
+    return;
+  }
+  core.removeCustomTool(tool.id);
+  sendLog('info', 'system', `已移除自定义工具: ${tool.name}`);
+  await checkVersions();
+}
+
+// 一键将 agyyolo（agy --dangerously-skip-permissions）配置到 ~/.bashrc、~/.zshrc
+async function installAgyyoloFlow() {
+  sendLog('start', 'system', '正在检测 agy 是否安装...');
+  try {
+    const result = await core.installAgyyolo();
+    if (!result.success) {
+      sendLog('error', 'system', result.message || 'agyyolo 配置失败');
+      return;
+    }
+    for (const item of result.results) {
+      sendLog(item.ok ? 'success' : 'error', 'system', `[${item.ok ? 'OK' : 'FAIL'}] ${item.profile} - ${item.reason}`);
+    }
+    sendLog('success', 'system', 'agyyolo 配置完成，请重新打开终端或执行 source ~/.bashrc（或 ~/.zshrc）后使用。');
+  } catch (err) {
+    sendLog('error', 'system', `配置 agyyolo 异常: ${err.message}`);
+  }
+}
+
+// =========================================================================
+// 全局按键绑定（modalOpen 时屏蔽，避免与弹窗内的输入按键冲突）
+// =========================================================================
+screen.key(['r', 'R'], () => { if (!modalOpen) checkVersions(); });
+screen.key(['u', 'U'], () => { if (!modalOpen) updateSelected(); });
+screen.key(['a', 'A'], () => { if (!modalOpen) updateAll(); });
+screen.key(['i', 'I'], () => { if (!modalOpen) installAllTools(); });
+screen.key(['n', 'N'], () => { if (!modalOpen) addCustomToolFlow(); });
+screen.key(['x', 'X'], () => { if (!modalOpen) removeSelectedCustomTool(); });
+screen.key(['m', 'M'], () => { if (!modalOpen) openRegistryPicker(); });
+screen.key(['y', 'Y'], () => { if (!modalOpen) installAgyyoloFlow(); });
+screen.key(['e', 'E'], () => { if (!modalOpen) exportLog(); });
+screen.key(['c', 'C'], () => { if (!modalOpen) clearLog(); });
 
 // 表格选中项变化时同步 selectedIndex
 table.on('select item', () => {
@@ -315,8 +538,8 @@ table.on('select item', () => {
 });
 
 // 表格回车也触发更新
-table.key(['enter'], () => { updateSelected(); });
-table.key(['space'], () => { updateSelected(); });
+table.key(['enter'], () => { if (!modalOpen) updateSelected(); });
+table.key(['space'], () => { if (!modalOpen) updateSelected(); });
 
 // =========================================================================
 // 启动
@@ -324,5 +547,6 @@ table.key(['space'], () => { updateSelected(); });
 // 渲染初始界面
 renderTools();
 screen.render();
-// 启动后自动检测一次
+// 启动后加载环境信息并自动检测一次版本
+loadEnvironmentInfo();
 checkVersions();

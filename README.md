@@ -4,15 +4,21 @@
 
 ## 功能特性
 
-- 自动检测 7 个 AI 编程 CLI 工具的本地版本与 npm 最新版本
-- 一键更新单个工具或全部可更新工具
-- 实时日志面板，流式输出 npm 安装过程
+- 自动检测 8 个 AI 编程 CLI 工具的本地版本与 npm 最新版本
+- 一键安装未安装的工具、一键更新可更新的工具（或单独安装/更新选中项）
+- 支持切换 npm 镜像源（官方源 / 淘宝镜像源），切换后立即用于检测与安装
+- 支持添加/移除自定义工具（任意 npm 包 + CLI 命令名）
+- 实时日志面板，流式输出 npm 安装过程；支持导出日志到文本文件
+- 头部展示 Node.js / npm 版本与系统发行版信息，环境异常时在日志中提示
+- 一键将 `agyyolo`（`agy --dangerously-skip-permissions`）函数配置到 `~/.bashrc` 和 `~/.zshrc`
 - 彩色状态徽章：最新 / 可更新 / 未安装 / 检测失败
 - 纯终端运行，无需 X11 / Wayland 桌面环境
 
-支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI、Google Antigravity CLI (agy)。
+支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI、Google Antigravity CLI (agy)，以及任意用户自定义的 npm 包工具。
 
 > 注：`agy` 不是 npm 包，通过官方脚本分发。本工具通过查询其 manifest JSON 检测最新版本，更新时执行官方安装脚本（`curl ... | bash`）。
+
+镜像源选择与自定义工具列表持久化保存在 `~/.config/ai-code-tool-updater/`（sudo 下为 `/root/.config/...`）。
 
 ## 运行要求
 
@@ -47,12 +53,18 @@ sudo npm start
 |------|------|
 | `r` | 检测所有工具版本 |
 | `↑` / `↓` | 在工具列表中上下选择 |
-| `u` | 更新当前选中的工具 |
+| `u` / `Enter` | 更新/安装当前选中的工具（未安装则安装，可更新则更新） |
 | `a` | 一键更新所有可更新的工具 |
+| `i` | 一键安装所有未安装的工具 |
+| `n` | 添加自定义工具（依次输入名称 / npm 包名 / 命令名 / 版本参数） |
+| `x` | 移除当前选中的自定义工具（内置工具不可移除） |
+| `m` | 切换 npm 镜像源（官方源 / 淘宝镜像源） |
+| `y` | 一键配置 `agyyolo`（写入 `~/.bashrc`、`~/.zshrc`） |
+| `e` | 导出日志到当前目录下的文本文件 |
 | `c` | 清空日志 |
 | `q` | 退出程序 |
 
-> 一键更新目前是**顺序执行**，避免多个 `npm install -g` 同时写全局目录造成锁竞争或符号链接损坏。
+> 一键更新/安装目前是**顺序执行**，避免多个 `npm install -g` 同时写全局目录造成锁竞争或符号链接损坏。
 
 启动后会自动检测一次版本。
 
