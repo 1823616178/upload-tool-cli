@@ -27,16 +27,21 @@ const path = require('path');
 const core = require('./lib/core');
 
 // =========================================================================
-// sudo 权限检查
-// 全局 npm install -g 需要 root 权限，启动时强制校验，未提权则提示并退出。
+// 提权检查
+// Unix：全局 npm install -g 需要 root 权限，检查 getuid。
+// Windows：function 不存在，需要以管理员身份运行 PowerShell/终端。
 // =========================================================================
-if (process.getuid() !== 0) {
+if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
   console.error('\n  \x1b[31m错误：请使用 sudo 启动本程序\x1b[0m\n');
   console.error('    sudo node tui.js');
   console.error('  或：');
   console.error('    sudo npm start\n');
   console.error('  原因：全局安装 npm 包需要 root 权限。\n');
   process.exit(1);
+}
+if (process.platform === 'win32') {
+  // Windows 下简单提示（真正的 Administrator 检测需要 child_process 调用 net session）
+  console.log('  提示：Windows 下请以管理员身份运行本程序（PowerShell/终端 右键 → 以管理员身份运行）。\n');
 }
 
 // =========================================================================
