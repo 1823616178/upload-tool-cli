@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // tui.js —— TUI 主入口
 // 基于 blessed 的终端 UI，用于检测和更新 AI 编码 CLI 工具
-// (Kimi / Claude / Codex / OpenCode / CodeBuddy / Qwen / Gemini)。
+// (Kimi / Claude / Codex / OpenCode / CodeBuddy / Qwen / Gemini / Grok /
+//  DevEco / Antigravity / AtomCode)。
 //
 // 运行方式（需要 root 权限，全局 npm 安装依赖）：
 //   sudo node tui.js
@@ -19,7 +20,8 @@
 //   y       一键配置 agyyolo（写入 ~/.bashrc、~/.zshrc）
 //   e       导出日志到文件
 //   c       清空日志
-//   q       退出程序
+//   PgUp/PgDn  翻看日志面板
+//   q       退出程序（有任务进行中时需再按一次确认）
 
 const blessed = require('blessed');
 const fs = require('fs');
@@ -48,12 +50,18 @@ if (process.platform === 'win32') {
 // 运行时状态
 // =========================================================================
 let toolsData = [];          // 检测结果数组，与 core.getAllTools() 同序
-let isChecking = false;       // 是否正在批量检测（防止重入）
-let isUpdating = false;       // 是否正在更新（防止重入）
+// 当前进行中的任务名（'检测' / '更新' / '安装'），null 表示空闲。
+// 检测与更新共用同一个状态：两者都会整体改写 toolsData，并发执行会互相覆盖结果。
+let busyTask = null;
 let selectedIndex = 0;        // 当前在表格中选中的工具索引（基于 toolsData）
 let modalOpen = false;        // 是否有弹窗（镜像源选择/添加工具）打开，打开时屏蔽全局快捷键
+// 重建表格期间置位：blessed 的 setData() 内部会调用 select(0)，
+// 从而触发 'select item' 事件把 selectedIndex 打回 0，需要在同步期间忽略该事件。
+let syncingSelection = false;
+let quitTimer = null;         // 有任务进行中时按 q 的二次确认计时器
 let envInfo = { node: null, npm: null, os: null, errors: [] }; // 环境检测结果
 const logLines = [];          // 纯文本日志行（用于导出，不含 blessed 颜色标签）
+const MAX_LOG_LINES = 5000;   // 导出用日志行数上限，超出后丢弃最旧的行
 
 // =========================================================================
 // 创建屏幕
@@ -65,8 +73,19 @@ const screen = blessed.screen({
   autoPadding: true
 });
 
-// 按键绑定：q / Ctrl-C 退出
-screen.key(['q', 'C-c'], () => process.exit(0));
+// 布局常量：头部信息栏 4 行、底部按键提示 2 行，中间由表格与日志瓜分
+const TABLE_TOP = 4;
+const FOOTER_HEIGHT = 2;
+
+// 表格高度按工具数量自适应：内置工具已有 11 个，固定 50% 分屏会让列表频繁滚动。
+// 上限取可用高度的 70%，保证日志面板至少还剩几行可见。
+function applyLayout() {
+  const available = screen.height - TABLE_TOP - FOOTER_HEIGHT;
+  const wanted = Math.max(toolsData.length, 1) + 3; // 数据行 + 表头 + 上下边框
+  const height = Math.max(6, Math.min(wanted, Math.floor(available * 0.7)));
+  table.height = height;
+  log.top = TABLE_TOP + height;
+}
 
 // =========================================================================
 // 头部信息栏
@@ -89,10 +108,10 @@ const header = blessed.box({
 // =========================================================================
 const table = blessed.listtable({
   parent: screen,
-  top: 4,
+  top: TABLE_TOP,
   left: 0,
   right: 0,
-  bottom: '50%',              // 表格占上半区（日志在下半区）
+  height: 10,                 // 初始高度，随后由 applyLayout() 按工具数量自适应
   border: { type: 'line' },
   style: {
     border: { fg: 'cyan' },
@@ -118,13 +137,15 @@ const table = blessed.listtable({
 // =========================================================================
 const log = blessed.log({
   parent: screen,
-  top: '50%',
+  top: TABLE_TOP + 10,        // 随 applyLayout() 跟随表格底部
   left: 0,
   right: 0,
-  bottom: 2,
+  bottom: FOOTER_HEIGHT,
   border: { type: 'line' },
   style: { border: { fg: 'cyan' }, fg: 'white' },
   label: ' 实时日志 ',
+  // blessed 的 log 默认 scrollback 为 Infinity，npm 安装输出量大时会一直堆积
+  scrollback: 2000,
   keys: true,
   mouse: true,
   scrollable: true,
@@ -143,8 +164,8 @@ const footer = blessed.box({
   height: 2,
   tags: true,
   content:
-    ' [r] 检测  [↑↓] 选择  [u] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
-    ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志',
+    ' [r] 检测  [↑↓] 选择  [u/Enter] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
+    ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志  [PgUp/PgDn] 翻日志',
   style: { fg: 'gray', bg: 'black' }
 });
 
@@ -211,6 +232,18 @@ function getToolName(toolId) {
   return t ? t.name : toolId.toUpperCase();
 }
 
+// 渲染节流：npm 安装是流式输出，一个 chunk 常包含多行，
+// 逐行整屏重绘既闪烁又费 CPU，这里把短时间内的多次请求合并成一次渲染。
+let renderTimer = null;
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    screen.render();
+  }, 40);
+  if (typeof renderTimer.unref === 'function') renderTimer.unref();
+}
+
 // 日志回调：供 core 模块调用
 function sendLog(type, toolId, message) {
   if (!message || String(message).trim() === '') return;
@@ -224,7 +257,9 @@ function sendLog(type, toolId, message) {
     logLines.push(`[${time}] ${toolName} ${line}`);
     log.log(`{gray-fg}[${escapeTags(time)}]{/} {${color}-fg}${escapeTags(toolName)}{/} ${escapeTags(line)}`);
   }
-  screen.render();
+  // 只保留最近的若干行，避免长时间运行后导出数组无限膨胀
+  if (logLines.length > MAX_LOG_LINES) logLines.splice(0, logLines.length - MAX_LOG_LINES);
+  scheduleRender();
 }
 
 // =========================================================================
@@ -236,6 +271,8 @@ function getStatusBadge(tool) {
   if (tool.notFound) return { text: '未安装', color: 'gray' };
   if (tool.error && !tool.installed) return { text: '检测失败', color: 'red' };
   if (tool.needsUpdate) return { text: '可更新', color: 'yellow' };
+  // 本地版本比远端新，通常是镜像源同步滞后，此时更新等于降级，明确区分出来
+  if (tool.localNewer) return { text: '本地较新', color: 'cyan' };
   if (tool.installed && tool.latestVersion) return { text: '最新', color: 'green' };
   if (tool.installed) return { text: '远端失败', color: 'red' };
   return { text: '未知', color: 'white' };
@@ -255,13 +292,20 @@ function renderTools() {
       escapeTags(t.latestVersion || '-')
     ]);
   }
+  // setData() 内部会调用 select(0) 并触发 'select item'，
+  // 若不先把选中项存下来并屏蔽事件，每次重绘后光标都会跳回第一行。
+  const keepIndex = selectedIndex;
+  syncingSelection = true;
   table.setData(rows);
 
   // 保持选中索引在合法范围
-  if (selectedIndex >= toolsData.length) selectedIndex = toolsData.length - 1;
-  if (selectedIndex < 0) selectedIndex = 0;
+  selectedIndex = Math.min(Math.max(keepIndex, 0), Math.max(toolsData.length - 1, 0));
   // listtable 的行号包含表头，所以选中行 = selectedIndex + 1
   if (toolsData.length > 0) table.select(selectedIndex + 1);
+  syncingSelection = false;
+
+  table.setLabel(` 工具列表 (${toolsData.length}) `);
+  applyLayout();
   screen.render();
 }
 
@@ -269,11 +313,26 @@ function renderTools() {
 // 业务操作
 // =========================================================================
 
+// 设置/清除当前进行中的任务，并同步刷新头部的状态指示
+function setBusy(task) {
+  busyTask = task;
+  updateHeaderInfo();
+}
+
+// 有任务进行中时拒绝新操作，并明确告知用户（此前是静默 return，用户会以为按键没生效）
+function rejectIfBusy(action) {
+  if (!busyTask) return false;
+  sendLog('info', 'system', `${busyTask}进行中，请等待完成后再${action}`);
+  return true;
+}
+
 // 检测所有工具版本
-async function checkVersions() {
-  if (isChecking) return;
-  isChecking = true;
-  clearLog();
+// clear=true 时先清空日志（仅手动按 r 触发）；
+// 更新/安装结束后的自动复检不能清日志，否则刚打完的安装输出会被立刻抹掉。
+async function checkVersions({ clear = false } = {}) {
+  if (rejectIfBusy('检测版本')) return;
+  setBusy('检测');
+  if (clear) clearLog();
   sendLog('info', 'system', '开始检测所有工具版本...');
 
   try {
@@ -283,7 +342,7 @@ async function checkVersions() {
   } catch (err) {
     sendLog('error', 'system', `检测失败: ${err.message}`);
   } finally {
-    isChecking = false;
+    setBusy(null);
   }
 }
 
@@ -291,18 +350,20 @@ async function checkVersions() {
 // 同一条 updateCmd 对"未安装"和"需要更新"两种情况都适用（npm install -g 兼具两种语义），
 // 所以这里不区分安装与更新，只在已是最新版本时跳过。
 async function updateSelected() {
-  if (isUpdating) return;
+  if (rejectIfBusy('更新')) return;
   if (selectedIndex < 0 || selectedIndex >= toolsData.length) {
     sendLog('error', 'system', '请先选择一个工具');
     return;
   }
   const tool = toolsData[selectedIndex];
   if (tool.installed && !tool.needsUpdate) {
-    sendLog('info', 'system', `${tool.name} 已是最新版本`);
+    sendLog('info', 'system', tool.localNewer
+      ? `${tool.name} 本地版本 (${tool.currentVersion}) 比当前镜像源的 ${tool.latestVersion} 更新，无需更新`
+      : `${tool.name} 已是最新版本`);
     return;
   }
 
-  isUpdating = true;
+  setBusy('更新');
   try {
     const result = await core.doUpdateTool(tool.id, sendLog);
     if (!result.success) {
@@ -313,20 +374,20 @@ async function updateSelected() {
   } catch (err) {
     sendLog('error', tool.id, `操作异常: ${err.message}`);
   } finally {
-    isUpdating = false;
+    setBusy(null);
   }
 }
 
 // 一键更新所有可更新的工具
 async function updateAll() {
-  if (isUpdating) return;
+  if (rejectIfBusy('批量更新')) return;
   const ids = toolsData.filter(t => t.needsUpdate).map(t => t.id);
   if (ids.length === 0) {
     sendLog('info', 'system', '没有需要更新的工具');
     return;
   }
 
-  isUpdating = true;
+  setBusy('更新');
   sendLog('start', 'system', `开始一键更新 ${ids.length} 个工具...`);
   try {
     await core.updateAllTools(ids, sendLog);
@@ -334,22 +395,22 @@ async function updateAll() {
   } catch (err) {
     sendLog('error', 'system', `一键更新异常: ${err.message}`);
   } finally {
-    isUpdating = false;
-    // 更新完毕后重新检测全部
+    setBusy(null);
+    // 更新完毕后重新检测全部（保留上面的安装日志，不清屏）
     await checkVersions();
   }
 }
 
 // 一键安装所有未安装（或检测失败）的工具
 async function installAllTools() {
-  if (isUpdating) return;
+  if (rejectIfBusy('批量安装')) return;
   const ids = toolsData.filter(t => !t.installed).map(t => t.id);
   if (ids.length === 0) {
     sendLog('info', 'system', '没有需要安装的工具');
     return;
   }
 
-  isUpdating = true;
+  setBusy('安装');
   sendLog('start', 'system', `开始一键安装 ${ids.length} 个工具...`);
   try {
     await core.updateAllTools(ids, sendLog);
@@ -357,7 +418,7 @@ async function installAllTools() {
   } catch (err) {
     sendLog('error', 'system', `一键安装异常: ${err.message}`);
   } finally {
-    isUpdating = false;
+    setBusy(null);
     await checkVersions();
   }
 }
@@ -405,8 +466,12 @@ function exportLog() {
 function updateHeaderInfo() {
   const registry = core.REGISTRIES.find(r => r.url === core.getCurrentRegistry());
   const registryName = registry ? registry.name : core.getCurrentRegistry();
+  // 进行中的任务在头部常驻显示，避免用户对着没反应的界面反复按键
+  const status = busyTask
+    ? `{yellow-fg}● ${escapeTags(busyTask)}中...{/}`
+    : '{green-fg}● 就绪{/}';
   header.setContent(
-    ' {bold}AI Code Tool Updater{/}  |  检测并更新 AI 编程 CLI 工具  |  {green-fg}[ROOT]{/}\n' +
+    ` {bold}AI Code Tool Updater{/}  |  检测并更新 AI 编程 CLI 工具  |  {green-fg}[ROOT]{/}  |  ${status}\n` +
     ` 镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`
   );
   screen.render();
@@ -482,7 +547,14 @@ async function addCustomToolFlow() {
   const versionArgInput = await promptInput('版本参数 (默认 --version):', '--version');
   const versionArg = versionArgInput || '--version';
 
-  const tool = core.addCustomTool({ name, pkg, cmd, versionArg });
+  let tool;
+  try {
+    // core 会校验包名/命令名/版本参数并查重，非法输入在这里被拒绝
+    tool = core.addCustomTool({ name, pkg, cmd, versionArg });
+  } catch (err) {
+    sendLog('error', 'system', `添加失败: ${err.message}`);
+    return;
+  }
   sendLog('success', 'system', `已添加自定义工具: ${tool.name}`);
   await checkVersions();
 }
@@ -524,7 +596,23 @@ async function installAgyyoloFlow() {
 // =========================================================================
 // 全局按键绑定（modalOpen 时屏蔽，避免与弹窗内的输入按键冲突）
 // =========================================================================
-screen.key(['r', 'R'], () => { if (!modalOpen) checkVersions(); });
+// 退出：有任务进行中时先给一次警告，5 秒内再按一次才真正退出。
+// 直接 process.exit 会硬杀掉正在跑的 npm，可能留下半安装的全局包。
+function requestQuit() {
+  if (modalOpen) return;
+  if (busyTask && !quitTimer) {
+    sendLog('error', 'system',
+      `${busyTask}进行中，强制退出可能导致全局包处于半安装状态；确认退出请在 5 秒内再按一次 q。`);
+    quitTimer = setTimeout(() => { quitTimer = null; }, 5000);
+    if (typeof quitTimer.unref === 'function') quitTimer.unref();
+    return;
+  }
+  screen.destroy();
+  process.exit(0);
+}
+
+screen.key(['q', 'C-c'], () => requestQuit());
+screen.key(['r', 'R'], () => { if (!modalOpen) checkVersions({ clear: true }); });
 screen.key(['u', 'U'], () => { if (!modalOpen) updateSelected(); });
 screen.key(['a', 'A'], () => { if (!modalOpen) updateAll(); });
 screen.key(['i', 'I'], () => { if (!modalOpen) installAllTools(); });
@@ -535,8 +623,28 @@ screen.key(['y', 'Y'], () => { if (!modalOpen) installAgyyoloFlow(); });
 screen.key(['e', 'E'], () => { if (!modalOpen) exportLog(); });
 screen.key(['c', 'C'], () => { if (!modalOpen) clearLog(); });
 
+// 日志面板翻页：焦点始终在表格上，这里提供不切焦点也能回看日志的方式
+screen.key(['pageup'], () => {
+  if (modalOpen) return;
+  log.scroll(-(log.height - 2));
+  screen.render();
+});
+screen.key(['pagedown'], () => {
+  if (modalOpen) return;
+  log.scroll(log.height - 2);
+  screen.render();
+});
+
+// 终端尺寸变化时重新分配表格与日志的高度
+screen.on('resize', () => {
+  applyLayout();
+  screen.render();
+});
+
 // 表格选中项变化时同步 selectedIndex
 table.on('select item', () => {
+  // renderTools() 重建表格期间的事件不是用户操作，忽略，否则会覆盖已保存的选中项
+  if (syncingSelection) return;
   // selected 是含表头在内的行号，转回 toolsData 索引
   const sel = table.selected;
   if (sel && sel > 0) selectedIndex = sel - 1;
@@ -551,6 +659,7 @@ table.key(['space'], () => { if (!modalOpen) updateSelected(); });
 // =========================================================================
 // 渲染初始界面
 renderTools();
+table.focus();
 screen.render();
 // 启动后加载环境信息并自动检测一次版本
 loadEnvironmentInfo();
