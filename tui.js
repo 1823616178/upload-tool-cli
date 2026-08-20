@@ -222,14 +222,22 @@ function escapeTags(s) {
   return String(s).replace(/[{}]/g, '');
 }
 
+// 内置/已有工具名缓存：toolsData 尚未就绪（如初次检测期间）时回退查
+// core.getAllTools()，但该调用每次都会读配置文件，流式日志下开销明显，
+// 因此只查一次并缓存；增删自定义工具后由调用方清空。
+let toolNameCache = null;
+function invalidateToolNameCache() {
+  toolNameCache = null;
+}
+
 // 根据 toolId 查找显示名（system 显示为 SYSTEM），优先在当前已检测的 toolsData 中查找
-// 以便自定义工具也能正确显示名称，找不到再退回 core.getAllTools()
+// 以便自定义工具也能正确显示名称，找不到再退回缓存的 core.getAllTools() 结果
 function getToolName(toolId) {
   if (toolId === 'system') return 'SYSTEM';
   const cached = toolsData.find(x => x.id === toolId);
   if (cached) return cached.name;
-  const t = core.getAllTools().find(x => x.id === toolId);
-  return t ? t.name : toolId.toUpperCase();
+  if (!toolNameCache) toolNameCache = new Map(core.getAllTools().map(t => [t.id, t.name]));
+  return toolNameCache.get(toolId) || toolId.toUpperCase();
 }
 
 // 渲染节流：npm 安装是流式输出，一个 chunk 常包含多行，
@@ -556,6 +564,7 @@ async function addCustomToolFlow() {
     return;
   }
   sendLog('success', 'system', `已添加自定义工具: ${tool.name}`);
+  invalidateToolNameCache();
   await checkVersions();
 }
 
@@ -571,6 +580,7 @@ async function removeSelectedCustomTool() {
     return;
   }
   core.removeCustomTool(tool.id);
+  invalidateToolNameCache();
   sendLog('info', 'system', `已移除自定义工具: ${tool.name}`);
   await checkVersions();
 }

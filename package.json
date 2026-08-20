@@ -20,7 +20,8 @@
         "opencode",
         "codebuddy",
         "qwen",
-        "gemini"
+        "gemini",
+        "qoder"
     ],
     "author": "",
     "license": "MIT",

@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- 自动检测 11 个 AI 编程 CLI 工具的本地版本与 npm 最新版本
+- 自动检测 12 个 AI 编程 CLI 工具的本地版本与 npm 最新版本
 - 一键安装未安装的工具、一键更新可更新的工具（或单独安装/更新选中项）
 - 支持切换 npm 镜像源（官方源 / 淘宝镜像源），切换后立即用于检测与安装
 - 支持添加/移除自定义工具（任意 npm 包 + CLI 命令名）
@@ -16,9 +16,9 @@
 - 头部常驻显示当前任务状态（就绪 / 检测中 / 更新中），任务进行中时按键会给出提示而不是静默忽略
 - 纯终端运行，无需 X11 / Wayland 桌面环境
 
-支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI、Grok CLI (grok)、DevEco CLI (devecocli)、Google Antigravity CLI (agy)、AtomCode，以及任意用户自定义的 npm 包工具。
+支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、Qwen Code、Gemini CLI、Grok CLI (grok)、DevEco CLI (devecocli)、Google Antigravity CLI (agy)、AtomCode、Qoder CLI (qoderclicn)，以及任意用户自定义的 npm 包工具。
 
-> 注：`agy`、`AtomCode` 均不是 npm 包，通过官方脚本分发。`agy` 通过查询其 manifest JSON 检测最新版本，更新时执行官方安装脚本（`curl ... | bash`）；`AtomCode` 通过查询 AtomGit Releases API 检测最新版本，更新时执行官方安装脚本（`curl ... | sh`）。
+> 注：`agy`、`AtomCode`、`Qoder CLI` 均不是 npm 包，通过官方脚本分发。`agy` 通过查询其 manifest JSON 检测最新版本，更新时执行官方安装脚本（`curl ... | bash`）；`AtomCode` 通过查询 AtomGit Releases API 检测最新版本，更新时执行官方安装脚本（`curl ... | sh`）；`Qoder CLI` 通过查询其 manifest JSON 的 `latest` 字段检测最新版本，更新时执行官方安装脚本（`curl -fsSL https://qoder.com.cn/install | bash`）。
 
 镜像源选择与自定义工具列表持久化保存在 `~/.config/ai-code-tool-updater/`（sudo 下为 `/root/.config/...`）。
 
