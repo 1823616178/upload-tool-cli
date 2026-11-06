@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // tui.js —— TUI 主入口
 // 基于 blessed 的终端 UI，用于检测和更新 AI 编码 CLI 工具
-// (Kimi / Claude / Codex / OpenCode / CodeBuddy / Qwen / Gemini / Grok /
-//  DevEco / Antigravity / AtomCode)。
+// (Kimi / Claude / Codex / OpenCode / CodeBuddy / CNB CLI / Qwen / Gemini / Grok /
+//  Antigravity / AtomCode / Qoder CLI / MiMo / Cursor / Command Code /
+//  Cline / DeepSeek dsh / MiniMax Code / Muse)。
 //
 // 运行方式（需要 root 权限，全局 npm 安装依赖）：
 //   sudo node tui.js
@@ -20,6 +21,7 @@
 //   y       一键配置 agyyolo（写入 ~/.bashrc、~/.zshrc）
 //   e       导出日志到文件
 //   c       清空日志
+//   v       开关霓虹动效 / 3D 舞台
 //   PgUp/PgDn  翻看日志面板
 //   q       退出程序（有任务进行中时需再按一次确认）
 
@@ -27,6 +29,7 @@ const blessed = require('blessed');
 const fs = require('fs');
 const path = require('path');
 const core = require('./lib/core');
+const scene = require('./lib/scene3d');
 
 // =========================================================================
 // 提权检查
@@ -59,6 +62,10 @@ let modalOpen = false;        // 是否有弹窗（镜像源选择/添加工具�
 // 从而触发 'select item' 事件把 selectedIndex 打回 0，需要在同步期间忽略该事件。
 let syncingSelection = false;
 let quitTimer = null;         // 有任务进行中时按 q 的二次确认计时器
+let fxEnabled = true;         // 霓虹描边、标题渐变和右侧 3D 舞台
+let fxTimer = null;
+let lastLogLabel = ' 实时日志 ';
+let lastStageLabel = '';
 let envInfo = { node: null, npm: null, os: null, errors: [] }; // 环境检测结果
 const logLines = [];          // 纯文本日志行（用于导出，不含 blessed 颜色标签）
 const MAX_LOG_LINES = 5000;   // 导出用日志行数上限，超出后丢弃最旧的行
@@ -73,13 +80,25 @@ const screen = blessed.screen({
   autoPadding: true
 });
 
-// 布局常量：头部信息栏 4 行、底部按键提示 2 行，中间由表格与日志瓜分
-const TABLE_TOP = 4;
+// 布局常量：头部信息栏 5 行（含一条波形）、底部按键提示 2 行，中间由表格与日志瓜分
+const TABLE_TOP = 5;
 const FOOTER_HEIGHT = 2;
 
-// 表格高度按工具数量自适应：内置工具已有 11 个，固定 50% 分屏会让列表频繁滚动。
+// 表格高度按工具数量自适应：内置工具已有 19 个，固定 50% 分屏会让列表频繁滚动。
 // 上限取可用高度的 70%，保证日志面板至少还剩几行可见。
+function stageVisible() {
+  return fxEnabled && screen.width >= scene.STAGE_MIN_SCREEN;
+}
+
 function applyLayout() {
+  const showStage = stageVisible();
+  const right = showStage ? scene.STAGE_WIDTH : 0;
+  header.right = right;
+  table.right = right;
+  log.right = right;
+  if (showStage) stage.show();
+  else stage.hide();
+
   const available = screen.height - TABLE_TOP - FOOTER_HEIGHT;
   const wanted = Math.max(toolsData.length, 1) + 3; // 数据行 + 表头 + 上下边框
   const height = Math.max(6, Math.min(wanted, Math.floor(available * 0.7)));
@@ -95,7 +114,7 @@ const header = blessed.box({
   top: 0,
   left: 0,
   right: 0,
-  height: 4,
+  height: TABLE_TOP,
   border: { type: 'line' },
   style: { border: { fg: 'cyan' }, fg: 'white' },
   tags: true,
@@ -123,8 +142,8 @@ const table = blessed.listtable({
   mouse: true,
   align: 'left',
   tags: true,
-  width: '100%',
   pad: 1,
+  // 不设 width:'100%'，否则会忽略 right，3D 舞台打开时表格会压到舞台上
   // 初始占位
   data: [
     ['#', '名称', '状态', '当前版本', '最新版本'],
@@ -156,6 +175,10 @@ const log = blessed.log({
 // =========================================================================
 // 底部按键提示栏
 // =========================================================================
+const FOOTER_TEXT =
+  ' [r] 检测  [↑↓] 选择  [u/Enter] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
+  ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志  [v] 动效  [PgUp/PgDn] 翻日志';
+
 const footer = blessed.box({
   parent: screen,
   bottom: 0,
@@ -163,11 +186,25 @@ const footer = blessed.box({
   right: 0,
   height: 2,
   tags: true,
-  content:
-    ' [r] 检测  [↑↓] 选择  [u/Enter] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
-    ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志  [PgUp/PgDn] 翻日志',
+  content: FOOTER_TEXT,
   style: { fg: 'gray', bg: 'black' }
 });
+
+// 右侧 3D 舞台。宽度不够时由 applyLayout() 隐藏，避免挤掉工具列表。
+const stage = blessed.box({
+  parent: screen,
+  top: 0,
+  right: 0,
+  bottom: FOOTER_HEIGHT,
+  width: scene.STAGE_WIDTH,
+  hidden: true,
+  border: { type: 'line' },
+  label: ' 3D ',
+  tags: true,
+  style: { border: { fg: 'magenta' }, fg: 'white' }
+});
+// 点在 3D 舞台上时把焦点还给工具列表，避免方向键失效
+stage.on('click', () => table.focus());
 
 // =========================================================================
 // 弹窗组件：镜像源选择列表 / 单行文本输入框
@@ -278,10 +315,14 @@ function sendLog(type, toolId, message) {
 function getStatusBadge(tool) {
   if (tool.notFound) return { text: '未安装', color: 'gray' };
   if (tool.error && !tool.installed) return { text: '检测失败', color: 'red' };
-  if (tool.needsUpdate) return { text: '可更新', color: 'yellow' };
+  // 用户级旧副本（如 ~/.local/bin/cursor-agent）遮蔽了公共安装时，在徽章后加 ⚠：
+  // 更新器只写公共目录，改不到那份副本，用户会遇到「更新成功但 --version 还是旧的」。
+  // 只做标记而不改状态文案，避免把「可更新」这类可操作信息盖掉。
+  const shadowMark = tool.shadowedBy ? ' ⚠' : '';
+  if (tool.needsUpdate) return { text: `可更新${shadowMark}`, color: 'yellow' };
   // 本地版本比远端新，通常是镜像源同步滞后，此时更新等于降级，明确区分出来
-  if (tool.localNewer) return { text: '本地较新', color: 'cyan' };
-  if (tool.installed && tool.latestVersion) return { text: '最新', color: 'green' };
+  if (tool.localNewer) return { text: `本地较新${shadowMark}`, color: 'cyan' };
+  if (tool.installed && tool.latestVersion) return { text: `最新${shadowMark}`, color: 'green' };
   if (tool.installed) return { text: '远端失败', color: 'red' };
   return { text: '未知', color: 'white' };
 }
@@ -471,16 +512,118 @@ function exportLog() {
 // =========================================================================
 // 环境信息 / 镜像源 —— 头部展示
 // =========================================================================
-function updateHeaderInfo() {
+function headerMeta() {
   const registry = core.REGISTRIES.find(r => r.url === core.getCurrentRegistry());
   const registryName = registry ? registry.name : core.getCurrentRegistry();
   // 进行中的任务在头部常驻显示，避免用户对着没反应的界面反复按键
   const status = busyTask
-    ? `{yellow-fg}● ${escapeTags(busyTask)}中...{/}`
-    : '{green-fg}● 就绪{/}';
+    ? `{yellow-fg}{bold}● ${escapeTags(busyTask)}中...{/}{/}`
+    : '{green-fg}{bold}● 就绪{/}{/}';
+  const meta =
+    `镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`;
+  return { status, meta };
+}
+
+function waveform(width, t) {
+  const bars = '▁▂▃▄▅▆▇█';
+  const n = Math.max(8, Math.min(width, 64));
+  let out = ' ';
+  const boost = busyTask ? 2.2 : 1;
+  for (let i = 0; i < n; i++) {
+    const v = Math.sin(t * 3.1 * boost + i * 0.38) * 0.55 + Math.sin(t * 8.2 * boost + i * 0.17) * 0.45;
+    const idx = Math.max(0, Math.min(bars.length - 1, Math.floor(((v + 1) / 2) * bars.length)));
+    const hex = scene.hslHex((t * 80 + i * 9) % 360, 0.9, 0.58);
+    out += `{${hex}-fg}${bars[idx]}{/}`;
+  }
+  return out;
+}
+
+function paintChrome(t) {
+  const { status, meta } = headerMeta();
+  const title = scene.gradientText('AI CODE TOOL UPDATER', t, 0);
+  const innerWidth = Math.max(12, (header.width || screen.width) - 4);
+  const compact = stageVisible();
+  const line2 = compact
+    ? `源 {yellow-fg}${escapeTags((core.REGISTRIES.find(r => r.url === core.getCurrentRegistry()) || {}).name || '')}{/}  Node ${escapeTags(envInfo.node || '-')}  npm ${escapeTags(envInfo.npm || '-')}`
+    : meta;
+  header.setContent(` ${title}  ${status}  {green-fg}[ROOT]{/}\n ${line2}\n${waveform(Math.min(innerWidth, 64), t)}`);
+  const hueSpeed = busyTask ? 120 : 46;
+  const border = scene.hslHex((t * hueSpeed) % 360, 0.88, 0.62);
+  header.style.border.fg = border;
+  table.style.border.fg = border;
+  log.style.border.fg = border;
+  stage.style.border.fg = scene.hslHex((t * hueSpeed + 128) % 360, 0.95, 0.66);
+  const logLabel = busyTask ? ` 实时日志  ${busyTask} ` : ' 实时日志 ';
+  if (logLabel !== lastLogLabel) {
+    lastLogLabel = logLabel;
+    log.setLabel(logLabel);
+  }
+}
+
+function paintStage(t) {
+  if (!stageVisible()) return;
+  const cols = Math.max(8, scene.STAGE_WIDTH - 2);
+  const rows = Math.max(6, screen.height - FOOTER_HEIGHT - 2);
+  const tool = toolsData[selectedIndex];
+  const name = tool ? String(tool.name).replace(/[{}]/g, '').slice(0, 18) : '';
+  const label = busyTask ? ` BOOST ${name} ` : ` 3D ${name} `;
+  if (label !== lastStageLabel) {
+    lastStageLabel = label;
+    stage.setLabel(label);
+  }
+  stage.setContent(scene.renderFrame(cols, rows, t, { turbo: !!busyTask }));
+}
+
+function paintFooter(t) {
+  let i = 0;
+  const colored = FOOTER_TEXT.replace(/\[[^\]]+\]/g, (token) => {
+    const hex = scene.hslHex((t * 70 + i * 26) % 360, 0.9, 0.66);
+    i += 1;
+    return `{${hex}-fg}${token}{/}`;
+  });
+  footer.setContent(colored);
+}
+
+function fxTick() {
+  if (!fxEnabled) return;
+  try {
+    const t = (Date.now() - fxEpoch) / 1000;
+    paintChrome(t);
+    paintStage(t);
+    paintFooter(t);
+    screen.render();
+  } catch (err) {
+    fxEnabled = false;
+    sendLog('error', 'system', `动效渲染失败，已关闭: ${err.message}`);
+  }
+}
+
+const fxEpoch = Date.now();
+
+function setFx(on) {
+  fxEnabled = on;
+  if (!on) {
+    header.style.border.fg = 'cyan';
+    table.style.border.fg = 'cyan';
+    log.style.border.fg = 'cyan';
+    stage.style.border.fg = 'magenta';
+    lastLogLabel = ' 实时日志 ';
+    log.setLabel(lastLogLabel);
+    footer.setContent(FOOTER_TEXT);
+  }
+  applyLayout();
+  updateHeaderInfo();
+}
+
+function updateHeaderInfo() {
+  if (fxEnabled) {
+    fxTick();
+    return;
+  }
+  const { status, meta } = headerMeta();
   header.setContent(
     ` {bold}AI Code Tool Updater{/}  |  检测并更新 AI 编程 CLI 工具  |  {green-fg}[ROOT]{/}  |  ${status}\n` +
-    ` 镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`
+    ` ${meta}`
   );
   screen.render();
 }
@@ -617,6 +760,7 @@ function requestQuit() {
     if (typeof quitTimer.unref === 'function') quitTimer.unref();
     return;
   }
+  if (fxTimer) clearInterval(fxTimer);
   screen.destroy();
   process.exit(0);
 }
@@ -632,6 +776,11 @@ screen.key(['m', 'M'], () => { if (!modalOpen) openRegistryPicker(); });
 screen.key(['y', 'Y'], () => { if (!modalOpen) installAgyyoloFlow(); });
 screen.key(['e', 'E'], () => { if (!modalOpen) exportLog(); });
 screen.key(['c', 'C'], () => { if (!modalOpen) clearLog(); });
+screen.key(['v', 'V'], () => {
+  if (modalOpen) return;
+  setFx(!fxEnabled);
+  sendLog('info', 'system', fxEnabled ? '动效已打开：霓虹描边与 3D 舞台' : '动效已关闭');
+});
 
 // 日志面板翻页：焦点始终在表格上，这里提供不切焦点也能回看日志的方式
 screen.key(['pageup'], () => {
@@ -671,6 +820,7 @@ table.key(['space'], () => { if (!modalOpen) updateSelected(); });
 renderTools();
 table.focus();
 screen.render();
+fxTimer = setInterval(fxTick, 80);
 // 启动后加载环境信息并自动检测一次版本
 loadEnvironmentInfo();
 checkVersions();
