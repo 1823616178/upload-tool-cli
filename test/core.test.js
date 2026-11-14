@@ -1,0 +1,468 @@
+const { describe, it, beforeEach, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const http = require("node:http");
+
+const core = require("../lib/core");
+
+function makeTempDir(prefix = "updater-test-") {
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe("version parsing and comparison", () => {
+    it("extractVersionNumber handles prefixes, suffixes, trailing punctuation, and build metadata", () => {
+        assert.equal(core.extractVersionNumber("2.1.201 (Claude Code)"), "2.1.201");
+        assert.equal(core.extractVersionNumber("codex-cli 0.142.5"), "0.142.5");
+        assert.equal(core.extractVersionNumber("v1.2.3."), "1.2.3");
+        assert.equal(core.extractVersionNumber("0.2.1-rc.2"), "0.2.1-rc.2");
+        assert.equal(core.extractVersionNumber("1.2.3.4"), "1.2.3.4");
+        assert.equal(core.extractVersionNumber("1.2.3+20260101"), "1.2.3+20260101");
+        assert.equal(core.extractVersionNumber("2026.10.22-27dcf5f"), "2026.10.22-27dcf5f");
+        assert.equal(core.extractVersionNumber(""), null);
+    });
+
+    it("compareVersions follows semver, prerelease, build metadata, and 4-part rules", () => {
+        assert.equal(core.compareVersions("v1.2.3", "1.2.3"), 0);
+        assert.equal(core.compareVersions("1.2.3+build.1", "1.2.3+build.2"), 0);
+        assert.equal(core.compareVersions("1.2.3", "1.2.4"), -1);
+        assert.equal(core.compareVersions("1.10.0", "1.2.0"), 1);
+        assert.equal(core.compareVersions("0.2.1-rc.2", "0.2.1-rc.10"), -1);
+        assert.equal(core.compareVersions("0.2.1-rc.10", "0.2.1"), -1);
+        assert.equal(core.compareVersions("1.2.3", "1.2.3.1"), -1);
+        assert.equal(core.compareVersions("1.2.3.0", "1.2.3"), 0);
+        assert.equal(core.compareVersions("not-a-version", "1.0.0"), null);
+    });
+
+    it("compareForTool handles calendar-build and muse-release schemes", () => {
+        const cursorTool = { versionScheme: "calendar-build" };
+        assert.equal(core.compareForTool(cursorTool, "2026.10.22-27dcf5f", "2026.10.22-1a2b3c4"), null);
+        assert.equal(core.compareForTool(cursorTool, "2026.10.21-fffffff", "2026.10.22-0000000"), -1);
+        assert.equal(core.compareForTool(cursorTool, "2026.10.23-0000000", "2026.10.22-fffffff"), 1);
+
+        const museTool = { versionScheme: "muse-release" };
+        assert.equal(core.compareForTool(museTool, "1.4.14-R9999", "1.4.14-R10000"), -1);
+        assert.equal(core.compareForTool(museTool, "1.4.14-R7309", "1.4.14-R7309.1"), -1);
+        assert.equal(core.compareForTool(museTool, "1.4.14-R7309.2", "1.4.14-R7309.1"), 1);
+        assert.equal(core.compareForTool(museTool, "1.4.14-R7309.1", "1.4.14-R7309.1"), 0);
+    });
+});
+
+describe("isCommandNotFound", () => {
+    it("identifies missing/non-executable errors and ignores runtime errors", () => {
+        assert.equal(core.isCommandNotFound({ exitCode: 127 }), true);
+        assert.equal(core.isCommandNotFound({ exitCode: 126 }), true);
+        assert.equal(core.isCommandNotFound({ code: "ENOENT" }), true);
+        assert.equal(core.isCommandNotFound({ code: "EACCES" }), true);
+        assert.equal(core.isCommandNotFound({ message: "sh: foo: command not found" }), true);
+        assert.equal(core.isCommandNotFound({ exitCode: 1, message: "network error" }), false);
+        assert.equal(core.isCommandNotFound(null), false);
+    });
+});
+
+describe("parseManifestJSON", () => {
+    it("parses valid JSON with default and custom version keys", () => {
+        const res1 = core.parseManifestJSON('{"version":"1.2.3","url":"https://x","sha512":"abc"}');
+        assert.deepEqual(res1, { version: "1.2.3", url: "https://x", sha512: "abc" });
+
+        const res2 = core.parseManifestJSON('{"latest":"2.0.0"}', "latest");
+        assert.equal(res2.version, "2.0.0");
+    });
+
+    it("falls back safely on malformed JSON and escapes regex metacharacters", () => {
+        const res = core.parseManifestJSON('{"v.1[test]": "3.4.5", invalid}', "v.1[test]");
+        assert.equal(res.version, "3.4.5");
+    });
+});
+
+describe("config persistence and custom tools", () => {
+    let tmpDir;
+    let prevEnvDir;
+
+    beforeEach(() => {
+        tmpDir = makeTempDir();
+        prevEnvDir = process.env.AI_TOOL_UPDATER_CONFIG_DIR;
+        process.env.AI_TOOL_UPDATER_CONFIG_DIR = tmpDir;
+        core.resetCaches();
+    });
+
+    afterEach(() => {
+        core.resetCaches();
+        if (prevEnvDir === undefined) delete process.env.AI_TOOL_UPDATER_CONFIG_DIR;
+        else process.env.AI_TOOL_UPDATER_CONFIG_DIR = prevEnvDir;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("persists registry selection and uses cache consistently", () => {
+        assert.equal(core.getCurrentRegistry(), core.NPM_REGISTRY);
+        const mirror = core.REGISTRIES[1].url;
+        core.setRegistry(mirror);
+        assert.equal(core.getCurrentRegistry(), mirror);
+
+        core.resetCaches();
+        assert.equal(core.getCurrentRegistry(), mirror);
+    });
+
+    it("validates, adds, deduplicates, and removes custom tools", () => {
+        assert.throws(() => core.addCustomTool({ name: "", pkg: "a", cmd: "a" }), /名称不能为空/);
+        assert.throws(() => core.addCustomTool({ name: "X", pkg: "foo; rm -rf /", cmd: "x" }), /包名不合法/);
+        assert.throws(() => core.addCustomTool({ name: "X", pkg: "good-pkg", cmd: "bad cmd" }), /命令名不合法/);
+        assert.throws(
+            () => core.addCustomTool({ name: "X", pkg: "good-pkg", cmd: "goodcmd", versionArg: "--ver;id" }),
+            /版本参数不合法/,
+        );
+
+        // Builtin duplicate detection
+        assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "evil-pkg", cmd: "claude" }), /已存在/);
+        assert.throws(
+            () => core.addCustomTool({ name: "Dup", pkg: "@anthropic-ai/claude-code", cmd: "mycmd" }),
+            /已存在/,
+        );
+
+        const added = core.addCustomTool({
+            name: "My Tool",
+            pkg: "@scope/my-tool",
+            cmd: "my-tool",
+            versionArg: "-v",
+        });
+        assert.equal(added.name, "My Tool");
+        assert.equal(core.loadCustomTools().length, 1);
+
+        const inAll = core.getAllTools().find((t) => t.id === added.id);
+        assert.ok(inAll);
+        assert.equal(inAll.isCustom, true);
+        assert.match(inAll.updateCmd, /npm install -g @scope\/my-tool@latest/);
+
+        const removed = core.removeCustomTool(added.id);
+        assert.equal(removed.id, added.id);
+        assert.equal(core.loadCustomTools().length, 0);
+    });
+});
+
+describe("local version detection helpers", () => {
+    let tmpDir;
+    let prevPath;
+
+    beforeEach(() => {
+        tmpDir = makeTempDir();
+        prevPath = process.env.PATH;
+    });
+
+    afterEach(() => {
+        process.env.PATH = prevPath;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("readSymlinkVersion detects version from public symlink and reports PATH shadow", () => {
+        const versionDir = path.join(tmpDir, "share", "versions", "2026.10.22-27dcf5f");
+        const publicDir = path.join(tmpDir, "public-bin");
+        const userDir = path.join(tmpDir, "user-bin");
+        fs.mkdirSync(versionDir, { recursive: true });
+        fs.mkdirSync(publicDir, { recursive: true });
+        fs.mkdirSync(userDir, { recursive: true });
+
+        const targetBin = path.join(versionDir, "cursor-agent");
+        fs.writeFileSync(targetBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+        const publicBin = path.join(publicDir, "cursor-agent");
+        fs.symlinkSync(targetBin, publicBin);
+
+        // Put a directory named cursor-agent in an earlier dir (must NOT trigger false positive)
+        const dirShadowParent = path.join(tmpDir, "dir-first");
+        fs.mkdirSync(path.join(dirShadowParent, "cursor-agent"), { recursive: true });
+        // Put a real executable shadow in userDir
+        const shadowBin = path.join(userDir, "cursor-agent");
+        fs.writeFileSync(shadowBin, "#!/bin/sh\necho old\n", { mode: 0o755 });
+
+        process.env.PATH = `${dirShadowParent}${path.delimiter}${userDir}${path.delimiter}${publicDir}`;
+        const tool = {
+            cmd: "cursor-agent",
+            localVersionFrom: "symlink",
+            symlinkVersionRe: /\/versions\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\/|$)/,
+            publicBinPath: publicBin,
+        };
+
+        const info = core.readSymlinkVersion(tool);
+        assert.ok(info);
+        assert.equal(info.installed, true);
+        assert.equal(info.version, "2026.10.22-27dcf5f");
+        assert.equal(info.shadowedBy, shadowBin);
+    });
+
+    it("checkLocalVersion picks version line after warning banner", async () => {
+        const binDir = path.join(tmpDir, "bin");
+        fs.mkdirSync(binDir, { recursive: true });
+        const script = path.join(binDir, "fake-cli");
+        fs.writeFileSync(
+            script,
+            "#!/bin/sh\necho ''\necho 'Warning: experimental feature'\necho 'fake-cli 3.2.1'\n",
+            { mode: 0o755 },
+        );
+        process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+
+        const res = await core.checkLocalVersion({ cmd: "fake-cli", versionArg: "--version" });
+        assert.equal(res.installed, true);
+        assert.equal(res.normalizedVersion, "3.2.1");
+    });
+
+    it("checkLocalVersion reports notFound when command is absent", async () => {
+        const res = await core.checkLocalVersion({
+            cmd: "definitely-nonexistent-cli-xyz-99999",
+            versionArg: "--version",
+        });
+        assert.equal(res.installed, false);
+        assert.equal(res.notFound, true);
+    });
+});
+
+describe("execCommand", () => {
+    it("reassembles split chunks and collapses carriage returns when lineBuffered is enabled", async () => {
+        const lines = [];
+        const script = [
+            "process.stdout.write('hel');",
+            "setTimeout(() => { process.stdout.write('lo\\nprogress 10%\\rprogress 100%\\ntail'); }, 20);",
+        ].join("");
+        const out = await core.execCommand(process.execPath, ["-e", script], {
+            lineBuffered: true,
+            onData: (line) => lines.push(line),
+        });
+        assert.match(out, /hello/);
+        assert.deepEqual(lines, ["hello", "progress 100%", "tail"]);
+    });
+
+    it("rejects with exitCode on non-zero exit and enforces timeout", async () => {
+        await assert.rejects(
+            () => core.execCommand(process.execPath, ["-e", "process.exit(42)"]),
+            (err) => err.exitCode === 42,
+        );
+
+        await assert.rejects(
+            () => core.execCommand(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeout: 80 }),
+            /超时/,
+        );
+    });
+});
+
+describe("httpGet", () => {
+    let server;
+    let baseUrl;
+
+    beforeEach(async () => {
+        server = http.createServer((req, res) => {
+            if (req.url === "/ok") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("hello-world");
+            } else if (req.url === "/redirect") {
+                res.writeHead(302, { Location: "/ok" });
+                res.end();
+            } else if (req.url === "/loop") {
+                res.writeHead(302, { Location: "/loop" });
+                res.end();
+            } else if (req.url === "/slow") {
+                setTimeout(() => {
+                    res.writeHead(200);
+                    res.end("late");
+                }, 400);
+            } else {
+                res.writeHead(404);
+                res.end("not found");
+            }
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const addr = server.address();
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+    });
+
+    afterEach(async () => {
+        await new Promise((resolve) => server.close(resolve));
+    });
+
+    it("handles 200 OK, relative redirects, redirect limit, HTTP errors, and timeouts", async () => {
+        assert.equal(await core.httpGet(`${baseUrl}/ok`, 2000), "hello-world");
+        assert.equal(await core.httpGet(`${baseUrl}/redirect`, 2000), "hello-world");
+        await assert.rejects(() => core.httpGet(`${baseUrl}/loop`, 2000, 2), /重定向次数过多/);
+        await assert.rejects(() => core.httpGet(`${baseUrl}/missing`, 2000), /HTTP 404/);
+        await assert.rejects(() => core.httpGet(`${baseUrl}/slow`, 80), /超时/);
+        await assert.rejects(() => core.httpGet("ftp://example.com/a", 2000), /不支持的协议/);
+    });
+});
+
+describe("installAgyyoloToProfile", () => {
+    let tmpDir;
+
+    beforeEach(() => {
+        tmpDir = makeTempDir();
+    });
+
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("writes function idempotently and forwards arguments", () => {
+        const rcPath = path.join(tmpDir, ".bashrc");
+        const first = core.installAgyyoloToProfile(rcPath);
+        assert.equal(first.ok, true);
+        assert.equal(first.reason, "已创建并写入");
+
+        const content = fs.readFileSync(rcPath, "utf-8");
+        assert.match(content, /agyyolo\(\)/);
+        assert.match(content, /agy --dangerously-skip-permissions "\$@"/);
+
+        const second = core.installAgyyoloToProfile(rcPath);
+        assert.equal(second.ok, true);
+        assert.equal(second.reason, "已存在，跳过");
+        assert.equal(fs.readFileSync(rcPath, "utf-8"), content);
+    });
+});
+
+describe("checkAllTools and checkEnvironment", () => {
+    let server;
+    let baseUrl;
+    let tmpDir;
+    let prevPath;
+
+    beforeEach(async () => {
+        tmpDir = makeTempDir();
+        prevPath = process.env.PATH;
+        server = http.createServer((req, res) => {
+            if (req.url === "/v2") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("2.0.0");
+            } else if (req.url === "/manifest") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ latest: "4.5.6" }));
+            } else if (req.url === "/install.sh") {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end('curl -fsSL https://downloads.cursor.com/lab/2026.11.01-abcdef1/linux/x64/pkg.tar.gz\n');
+            } else if (req.url === "/release") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ body: '"tag_name": "v0.0.1"', tag_name: "v4.25.9" }));
+            } else {
+                res.writeHead(200, { "Content-Type": "text/plain" });
+                res.end("1.0.0");
+            }
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        baseUrl = `http://127.0.0.1:${server.address().port}`;
+    });
+
+    afterEach(async () => {
+        process.env.PATH = prevPath;
+        await new Promise((resolve) => server.close(resolve));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("checks tools with concurrency limit and emits progress in order-preserving array", async () => {
+        const binDir = path.join(tmpDir, "bin");
+        fs.mkdirSync(binDir, { recursive: true });
+        for (const [name, ver] of [
+            ["t-old", "1.0.0"],
+            ["t-cur", "2.0.0"],
+            ["t-new", "3.0.0"],
+        ]) {
+            const p = path.join(binDir, name);
+            fs.writeFileSync(p, `#!/bin/sh\necho ${ver}\n`, { mode: 0o755 });
+        }
+        process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+
+        const tools = [
+            { id: "old", name: "Old", cmd: "t-old", versionArg: "--version", type: "script", latestTextUrl: `${baseUrl}/v2` },
+            { id: "cur", name: "Cur", cmd: "t-cur", versionArg: "--version", type: "script", latestTextUrl: `${baseUrl}/v2` },
+            { id: "new", name: "New", cmd: "t-new", versionArg: "--version", type: "script", latestTextUrl: `${baseUrl}/v2` },
+            { id: "miss", name: "Miss", cmd: "nonexistent-t-xyz", versionArg: "--version", type: "script", latestTextUrl: `${baseUrl}/v2` },
+        ];
+
+        const progressIndices = [];
+        const results = await core.checkAllTools(null, {
+            tools,
+            concurrency: 2,
+            onProgress: (idx, res) => {
+                progressIndices.push({ idx, id: res.id });
+            },
+        });
+
+        assert.equal(results.length, 4);
+        assert.equal(progressIndices.length, 4);
+        assert.deepEqual(
+            results.map((r) => [r.id, r.installed, r.needsUpdate, r.localNewer, !!r.notFound]),
+            [
+                ["old", true, true, false, false],
+                ["cur", true, false, false, false],
+                ["new", true, false, true, false],
+                ["miss", false, false, false, true],
+            ],
+        );
+    });
+
+    it("checkEnvironment returns node, npm, and os info", async () => {
+        const env = await core.checkEnvironment();
+        assert.match(env.node, /^v\d+/);
+        assert.ok(env.os);
+    });
+
+    it("checkLatestVersion parses manifestUrl, versionSourceUrl, and releaseApi JSON safely", async () => {
+        const manifestRes = await core.checkLatestVersion({
+            id: "m",
+            name: "M",
+            type: "script",
+            manifestUrl: `${baseUrl}/manifest`,
+            manifestVersionKey: "latest",
+        });
+        assert.equal(manifestRes.latest, "4.5.6");
+
+        const scriptRes = await core.checkLatestVersion({
+            id: "c",
+            name: "C",
+            type: "script",
+            versionSourceUrl: `${baseUrl}/install.sh`,
+            versionSourceRe: /downloads\.cursor\.com\/lab\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\//,
+        });
+        assert.equal(scriptRes.latest, "2026.11.01-abcdef1");
+
+        const relRes = await core.checkLatestVersion({
+            id: "r",
+            name: "R",
+            type: "release",
+            releaseApi: `${baseUrl}/release`,
+        });
+        assert.equal(relRes.latest, "4.25.9");
+    });
+
+    it("readHomeVersionFile reads version file and verifies executable", () => {
+        const prevHome = process.env.HOME;
+        const prevSudo = process.env.SUDO_USER;
+        try {
+            process.env.HOME = tmpDir;
+            delete process.env.SUDO_USER;
+            core.resetCaches();
+
+            const localBin = path.join(tmpDir, ".local", "bin");
+            fs.mkdirSync(localBin, { recursive: true });
+            fs.writeFileSync(path.join(localBin, ".muse-version"), "1.4.14-R7309.1\n", "utf-8");
+            fs.writeFileSync(path.join(localBin, "muse"), "#!/bin/sh\n", { mode: 0o755 });
+            process.env.PATH = `${localBin}${path.delimiter}${prevPath}`;
+
+            const info = core.readHomeVersionFile({
+                cmd: "muse",
+                versionFile: path.join(".local", "bin", ".muse-version"),
+            });
+            assert.ok(info);
+            assert.equal(info.installed, true);
+            assert.equal(info.version, "1.4.14-R7309.1");
+            assert.equal(info.shadowedBy, null);
+        } finally {
+            process.env.HOME = prevHome;
+            if (prevSudo !== undefined) process.env.SUDO_USER = prevSudo;
+            core.resetCaches();
+        }
+    });
+
+    it("killActiveChildren terminates running child process groups", async () => {
+        const running = core.execCommand(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+            timeout: 15000,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        core.killActiveChildren();
+        await assert.rejects(() => running);
+    });
+});

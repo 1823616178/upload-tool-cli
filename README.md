@@ -28,7 +28,7 @@
 
 ## 运行要求
 
-- Linux + Node.js（建议 16+）
+- Linux + Node.js（建议 18+）
 - npm（已安装并在 PATH 中）
 - **root 权限**（`npm install -g` 全局安装需要）
 

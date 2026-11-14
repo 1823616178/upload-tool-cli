@@ -8,7 +8,8 @@
     },
     "scripts": {
         "start": "node tui.js",
-        "tui": "node tui.js"
+        "tui": "node tui.js",
+        "test": "node --test"
     },
     "keywords": [
         "updater",
@@ -23,8 +24,13 @@
         "cnb",
         "qwen",
         "gemini",
-        "qoder",
+        "grok",
+        "agy",
+        "atomcode",
+        "qodercli",
+        "qoderclicn",
         "mimo",
+        "command-code",
         "cline",
         "dsh",
         "minimax",

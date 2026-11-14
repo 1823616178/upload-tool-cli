@@ -82,10 +82,67 @@ const screen = blessed.screen({
 
 // 布局常量：头部信息栏 5 行（含一条波形）、底部按键提示 2 行，中间由表格与日志瓜分
 const TABLE_TOP = 5;
-const FOOTER_HEIGHT = 2;
+const FOOTER_ITEMS = [
+  '[r] 检测',
+  '[↑↓] 选择',
+  '[u/Enter] 更新/安装',
+  '[a] 全部更新',
+  '[i] 全部安装',
+  '[n] 添加工具',
+  '[x] 移除自定义',
+  '[m] 切换镜像源',
+  '[y] 配置agyyolo',
+  '[e] 导出日志',
+  '[c] 清空日志',
+  '[v] 动效',
+  '[PgUp/PgDn] 翻日志',
+  '[q] 退出'
+];
 
-// 表格高度按工具数量自适应：内置工具已有 19 个，固定 50% 分屏会让列表频繁滚动。
-// 上限取可用高度的 70%，保证日志面板至少还剩几行可见。
+function displayWidth(str) {
+  let w = 0;
+  for (const ch of str) {
+    w += ch.codePointAt(0) > 0x7f ? 2 : 1;
+  }
+  return w;
+}
+
+function buildFooterText(screenWidth) {
+  const maxWidth = Math.max(30, (screenWidth || 80) - 2);
+  const lines = [];
+  let current = '';
+  let currentWidth = 0;
+  for (const item of FOOTER_ITEMS) {
+    const itemWidth = displayWidth(item);
+    const gap = current ? 2 : 1;
+    if (current && currentWidth + gap + itemWidth > maxWidth) {
+      lines.push(current);
+      current = ' ' + item;
+      currentWidth = 1 + itemWidth;
+    } else {
+      current += (current ? '  ' : ' ') + item;
+      currentWidth += gap + itemWidth;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.join('\n');
+}
+
+function getFooterHeight() {
+  return buildFooterText(screen.width).split('\n').length;
+}
+
+// 底部快捷键提示配色：按键用柔和青蓝（[q] 用柔琥珀区分），说明文字用浅灰并继承终端背景，
+// 避免在暗色/非纯黑终端下出现刺眼彩虹闪烁或黑底低对比条。
+function formatFooterMarkup(screenWidth) {
+  return buildFooterText(screenWidth).replace(/\[[^\]]+\]/g, (token) => {
+    const color = token === '[q]' ? '#d49b6a' : '#66b2cc';
+    return `{${color}-fg}{bold}${token}{/}`;
+  });
+}
+
+// 表格高度按工具数量自适应：内置工具已有 20 个，固定 50% 分屏会让列表频繁滚动。
+// 窄终端下同时保证 footer 完整显示、日志区至少保留 3 行可见。
 function stageVisible() {
   return fxEnabled && screen.width >= scene.STAGE_MIN_SCREEN;
 }
@@ -93,15 +150,23 @@ function stageVisible() {
 function applyLayout() {
   const showStage = stageVisible();
   const right = showStage ? scene.STAGE_WIDTH : 0;
+  const footerHeight = getFooterHeight();
+
   header.right = right;
   table.right = right;
   log.right = right;
+  log.bottom = footerHeight;
+  stage.bottom = footerHeight;
+  footer.height = footerHeight;
+  footer.setContent(formatFooterMarkup(screen.width));
+
   if (showStage) stage.show();
   else stage.hide();
 
-  const available = screen.height - TABLE_TOP - FOOTER_HEIGHT;
+  const available = Math.max(6, screen.height - TABLE_TOP - footerHeight);
+  const maxTable = Math.max(3, available - 3);
   const wanted = Math.max(toolsData.length, 1) + 3; // 数据行 + 表头 + 上下边框
-  const height = Math.max(6, Math.min(wanted, Math.floor(available * 0.7)));
+  const height = Math.min(wanted, Math.max(3, Math.floor(available * 0.7)), maxTable);
   table.height = height;
   log.top = TABLE_TOP + height;
 }
@@ -159,7 +224,7 @@ const log = blessed.log({
   top: TABLE_TOP + 10,        // 随 applyLayout() 跟随表格底部
   left: 0,
   right: 0,
-  bottom: FOOTER_HEIGHT,
+  bottom: 2,
   border: { type: 'line' },
   style: { border: { fg: 'cyan' }, fg: 'white' },
   label: ' 实时日志 ',
@@ -171,14 +236,11 @@ const log = blessed.log({
   scrollbar: { ch: ' ', track: { bg: 'gray' }, style: { bg: 'white' } },
   tags: true
 });
+log.on('click', () => table.focus());
 
 // =========================================================================
 // 底部按键提示栏
 // =========================================================================
-const FOOTER_TEXT =
-  ' [r] 检测  [↑↓] 选择  [u/Enter] 更新/安装选中  [a] 全部更新  [i] 全部安装  [q] 退出\n' +
-  ' [n] 添加工具  [x] 移除自定义  [m] 切换镜像源  [y] 配置agyyolo  [e] 导出日志  [c] 清空日志  [v] 动效  [PgUp/PgDn] 翻日志';
-
 const footer = blessed.box({
   parent: screen,
   bottom: 0,
@@ -186,8 +248,8 @@ const footer = blessed.box({
   right: 0,
   height: 2,
   tags: true,
-  content: FOOTER_TEXT,
-  style: { fg: 'gray', bg: 'black' }
+  content: formatFooterMarkup(screen.width),
+  style: { fg: '#c6d0db' }
 });
 
 // 右侧 3D 舞台。宽度不够时由 applyLayout() 隐藏，避免挤掉工具列表。
@@ -195,7 +257,7 @@ const stage = blessed.box({
   parent: screen,
   top: 0,
   right: 0,
-  bottom: FOOTER_HEIGHT,
+  bottom: 2,
   width: scene.STAGE_WIDTH,
   hidden: true,
   border: { type: 'line' },
@@ -254,14 +316,25 @@ const LOG_COLOR = {
   data: 'gray'
 };
 
-// blessed 用 {} 包裹标签，用户输出中的 { } 需先转义避免误判
+// ANSI 控制序列（SGR 颜色、OSC 超链接/标题、光标控制），避免污染终端日志与导出文件
+const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+function stripAnsi(s) {
+  return String(s).replace(ANSI_RE, '');
+}
+
+// blessed 用 {} 包裹标签，用户输出中的 { } 需转义为 {open}/{close} 以保留原始字符
 function escapeTags(s) {
-  return String(s).replace(/[{}]/g, '');
+  return blessed.escape(String(s));
+}
+
+function formatTime(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 // 内置/已有工具名缓存：toolsData 尚未就绪（如初次检测期间）时回退查
-// core.getAllTools()，但该调用每次都会读配置文件，流式日志下开销明显，
-// 因此只查一次并缓存；增删自定义工具后由调用方清空。
+// core.getAllTools()，只查一次并缓存；增删自定义工具后由调用方清空。
 let toolNameCache = null;
 function invalidateToolNameCache() {
   toolNameCache = null;
@@ -291,13 +364,15 @@ function scheduleRender() {
 
 // 日志回调：供 core 模块调用
 function sendLog(type, toolId, message) {
-  if (!message || String(message).trim() === '') return;
-  const time = new Date().toLocaleTimeString();
+  if (!message) return;
+  const cleaned = stripAnsi(message);
+  if (cleaned.trim() === '') return;
+  const time = formatTime();
   const color = LOG_COLOR[type] || 'white';
   const toolName = getToolName(toolId);
 
   // 多行消息拆分，每行单独输出
-  const lines = String(message).split(/\r?\n/).filter(l => l.trim() !== '');
+  const lines = cleaned.split(/\r?\n/).filter(l => l.trim() !== '');
   for (const line of lines) {
     logLines.push(`[${time}] ${toolName} ${line}`);
     log.log(`{gray-fg}[${escapeTags(time)}]{/} {${color}-fg}${escapeTags(toolName)}{/} ${escapeTags(line)}`);
@@ -313,6 +388,7 @@ function sendLog(type, toolId, message) {
 // =========================================================================
 // 根据工具状态返回 { text, color }，用于在表格中显示彩色状态徽章
 function getStatusBadge(tool) {
+  if (tool.checking) return { text: '检测中...', color: 'cyan' };
   if (tool.notFound) return { text: '未安装', color: 'gray' };
   if (tool.error && !tool.installed) return { text: '检测失败', color: 'red' };
   // 用户级旧副本（如 ~/.local/bin/cursor-agent）遮蔽了公共安装时，在徽章后加 ⚠：
@@ -325,6 +401,27 @@ function getStatusBadge(tool) {
   if (tool.installed && tool.latestVersion) return { text: `最新${shadowMark}`, color: 'green' };
   if (tool.installed) return { text: '远端失败', color: 'red' };
   return { text: '未知', color: 'white' };
+}
+
+function createPendingToolsData() {
+  return core.getAllTools().map(t => ({ ...t, checking: true }));
+}
+
+let tableRenderTimer = null;
+function scheduleRenderTools() {
+  if (tableRenderTimer) return;
+  tableRenderTimer = setTimeout(() => {
+    tableRenderTimer = null;
+    renderTools();
+  }, 100);
+  if (typeof tableRenderTimer.unref === 'function') tableRenderTimer.unref();
+}
+
+function flushScheduledRenderTools() {
+  if (tableRenderTimer) {
+    clearTimeout(tableRenderTimer);
+    tableRenderTimer = null;
+  }
 }
 
 function renderTools() {
@@ -382,13 +479,26 @@ async function checkVersions({ clear = false } = {}) {
   if (rejectIfBusy('检测版本')) return;
   setBusy('检测');
   if (clear) clearLog();
+  toolsData = createPendingToolsData();
+  renderTools();
   sendLog('info', 'system', '开始检测所有工具版本...');
 
   try {
-    toolsData = await core.checkAllTools(sendLog);
+    toolsData = await core.checkAllTools(sendLog, {
+      onProgress: (idx, res) => {
+        if (idx >= 0 && idx < toolsData.length) {
+          toolsData[idx] = res;
+          scheduleRenderTools();
+        }
+      }
+    });
+    flushScheduledRenderTools();
     renderTools();
     sendLog('success', 'system', '版本检测完成');
   } catch (err) {
+    flushScheduledRenderTools();
+    toolsData = toolsData.map(t => (t.checking ? { ...t, checking: false, error: err.message } : t));
+    renderTools();
     sendLog('error', 'system', `检测失败: ${err.message}`);
   } finally {
     setBusy(null);
@@ -477,9 +587,14 @@ async function refreshSingleTool(toolId) {
   try {
     const tool = core.getAllTools().find(t => t.id === toolId);
     if (!tool) return;
-    const updated = await core.checkTool(tool, sendLog);
     const idx = toolsData.findIndex(t => t.id === toolId);
-    if (idx !== -1) toolsData[idx] = updated;
+    if (idx !== -1) {
+      toolsData[idx] = { ...toolsData[idx], checking: true };
+      renderTools();
+    }
+    const updated = await core.checkTool(tool, sendLog);
+    const curIdx = toolsData.findIndex(t => t.id === toolId);
+    if (curIdx !== -1) toolsData[curIdx] = updated;
     renderTools();
   } catch (err) {
     sendLog('error', toolId, `刷新版本失败: ${err.message}`);
@@ -503,6 +618,7 @@ function exportLog() {
   const filePath = path.join(process.cwd(), fileName);
   try {
     fs.writeFileSync(filePath, logLines.join('\n') + '\n', 'utf-8');
+    core.chownToRealUser(filePath);
     sendLog('success', 'system', `日志已导出到: ${filePath}`);
   } catch (err) {
     sendLog('error', 'system', `导出失败: ${err.message}`);
@@ -513,15 +629,16 @@ function exportLog() {
 // 环境信息 / 镜像源 —— 头部展示
 // =========================================================================
 function headerMeta() {
-  const registry = core.REGISTRIES.find(r => r.url === core.getCurrentRegistry());
-  const registryName = registry ? registry.name : core.getCurrentRegistry();
+  const currentUrl = core.getCurrentRegistry();
+  const registry = core.REGISTRIES.find(r => r.url === currentUrl);
+  const registryName = registry ? registry.name : currentUrl;
   // 进行中的任务在头部常驻显示，避免用户对着没反应的界面反复按键
   const status = busyTask
     ? `{yellow-fg}{bold}● ${escapeTags(busyTask)}中...{/}{/}`
     : '{green-fg}{bold}● 就绪{/}{/}';
   const meta =
     `镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`;
-  return { status, meta };
+  return { status, meta, registryName };
 }
 
 function waveform(width, t) {
@@ -539,20 +656,24 @@ function waveform(width, t) {
 }
 
 function paintChrome(t) {
-  const { status, meta } = headerMeta();
+  const { status, meta, registryName } = headerMeta();
   const title = scene.gradientText('AI CODE TOOL UPDATER', t, 0);
-  const innerWidth = Math.max(12, (header.width || screen.width) - 4);
   const compact = stageVisible();
+  const headerWidth = compact ? screen.width - scene.STAGE_WIDTH : screen.width;
+  const innerWidth = Math.max(12, headerWidth - 4);
   const line2 = compact
-    ? `源 {yellow-fg}${escapeTags((core.REGISTRIES.find(r => r.url === core.getCurrentRegistry()) || {}).name || '')}{/}  Node ${escapeTags(envInfo.node || '-')}  npm ${escapeTags(envInfo.npm || '-')}`
+    ? `源 {yellow-fg}${escapeTags(registryName)}{/}  Node ${escapeTags(envInfo.node || '-')}  npm ${escapeTags(envInfo.npm || '-')}`
     : meta;
   header.setContent(` ${title}  ${status}  {green-fg}[ROOT]{/}\n ${line2}\n${waveform(Math.min(innerWidth, 64), t)}`);
-  const hueSpeed = busyTask ? 120 : 46;
-  const border = scene.hslHex((t * hueSpeed) % 360, 0.88, 0.62);
+  // 边框采用低饱和冷色区间缓慢呼吸过渡，避免全色相高速闪烁刺眼
+  const borderSpeed = busyTask ? 0.45 : 0.25;
+  const borderHue = 195 + Math.sin(t * borderSpeed) * 20;
+  const stageHue = 275 + Math.sin(t * borderSpeed + 1.2) * 20;
+  const border = scene.hslHex(borderHue, 0.45, 0.48);
   header.style.border.fg = border;
   table.style.border.fg = border;
   log.style.border.fg = border;
-  stage.style.border.fg = scene.hslHex((t * hueSpeed + 128) % 360, 0.95, 0.66);
+  stage.style.border.fg = scene.hslHex(stageHue, 0.45, 0.50);
   const logLabel = busyTask ? ` 实时日志  ${busyTask} ` : ' 实时日志 ';
   if (logLabel !== lastLogLabel) {
     lastLogLabel = logLabel;
@@ -563,7 +684,7 @@ function paintChrome(t) {
 function paintStage(t) {
   if (!stageVisible()) return;
   const cols = Math.max(8, scene.STAGE_WIDTH - 2);
-  const rows = Math.max(6, screen.height - FOOTER_HEIGHT - 2);
+  const rows = Math.max(6, screen.height - getFooterHeight() - 2);
   const tool = toolsData[selectedIndex];
   const name = tool ? String(tool.name).replace(/[{}]/g, '').slice(0, 18) : '';
   const label = busyTask ? ` BOOST ${name} ` : ` 3D ${name} `;
@@ -574,23 +695,12 @@ function paintStage(t) {
   stage.setContent(scene.renderFrame(cols, rows, t, { turbo: !!busyTask }));
 }
 
-function paintFooter(t) {
-  let i = 0;
-  const colored = FOOTER_TEXT.replace(/\[[^\]]+\]/g, (token) => {
-    const hex = scene.hslHex((t * 70 + i * 26) % 360, 0.9, 0.66);
-    i += 1;
-    return `{${hex}-fg}${token}{/}`;
-  });
-  footer.setContent(colored);
-}
-
 function fxTick() {
-  if (!fxEnabled) return;
+  if (!fxEnabled || modalOpen) return;
   try {
     const t = (Date.now() - fxEpoch) / 1000;
     paintChrome(t);
     paintStage(t);
-    paintFooter(t);
     screen.render();
   } catch (err) {
     fxEnabled = false;
@@ -609,7 +719,6 @@ function setFx(on) {
     stage.style.border.fg = 'magenta';
     lastLogLabel = ' 实时日志 ';
     log.setLabel(lastLogLabel);
-    footer.setContent(FOOTER_TEXT);
   }
   applyLayout();
   updateHeaderInfo();
@@ -651,7 +760,11 @@ function promptInput(label, initial) {
       modalOpen = false;
       table.focus();
       screen.render();
-      resolve(err ? null : (value || '').trim());
+      if (err || value == null) {
+        resolve(null);
+        return;
+      }
+      resolve(String(value).trim());
     });
   });
 }
@@ -665,7 +778,7 @@ function closeRegistryList() {
 }
 
 function openRegistryPicker() {
-  if (modalOpen) return;
+  if (modalOpen || rejectIfBusy('切换镜像源')) return;
   modalOpen = true;
   const current = core.getCurrentRegistry();
   const items = core.REGISTRIES.map(r => `${r.name}${r.url === current ? '  {green-fg}(当前){/}' : ''}`);
@@ -688,7 +801,7 @@ function openRegistryPicker() {
 
 // 添加自定义工具（依次询问名称 / 包名 / 命令 / 版本参数）
 async function addCustomToolFlow() {
-  if (modalOpen) return;
+  if (modalOpen || rejectIfBusy('添加自定义工具')) return;
   const name = await promptInput('工具名称:', '');
   if (!name) return;
   const pkg = await promptInput('npm 包名:', '');
@@ -696,6 +809,7 @@ async function addCustomToolFlow() {
   const cmd = await promptInput('CLI 命令名:', '');
   if (!cmd) return;
   const versionArgInput = await promptInput('版本参数 (默认 --version):', '--version');
+  if (versionArgInput === null) return;
   const versionArg = versionArgInput || '--version';
 
   let tool;
@@ -708,11 +822,21 @@ async function addCustomToolFlow() {
   }
   sendLog('success', 'system', `已添加自定义工具: ${tool.name}`);
   invalidateToolNameCache();
-  await checkVersions();
+  const addedEntry = core.getAllTools().find(t => t.id === tool.id) || { ...tool, isCustom: true };
+  toolsData.push({ ...addedEntry, checking: true });
+  selectedIndex = toolsData.length - 1;
+  renderTools();
+  setBusy('检测');
+  try {
+    await refreshSingleTool(tool.id);
+  } finally {
+    setBusy(null);
+  }
 }
 
 // 移除当前选中的自定义工具（内置工具不可移除）
 async function removeSelectedCustomTool() {
+  if (modalOpen || rejectIfBusy('移除自定义工具')) return;
   if (selectedIndex < 0 || selectedIndex >= toolsData.length) {
     sendLog('error', 'system', '请先选择一个工具');
     return;
@@ -724,12 +848,15 @@ async function removeSelectedCustomTool() {
   }
   core.removeCustomTool(tool.id);
   invalidateToolNameCache();
+  toolsData = toolsData.filter(t => t.id !== tool.id);
+  renderTools();
   sendLog('info', 'system', `已移除自定义工具: ${tool.name}`);
-  await checkVersions();
 }
 
 // 一键将 agyyolo（agy --dangerously-skip-permissions）配置到 ~/.bashrc、~/.zshrc
 async function installAgyyoloFlow() {
+  if (modalOpen || rejectIfBusy('配置 agyyolo')) return;
+  setBusy('配置');
   sendLog('start', 'system', '正在检测 agy 是否安装...');
   try {
     const result = await core.installAgyyolo();
@@ -743,6 +870,8 @@ async function installAgyyoloFlow() {
     sendLog('success', 'system', 'agyyolo 配置完成，请重新打开终端或执行 source ~/.bashrc（或 ~/.zshrc）后使用。');
   } catch (err) {
     sendLog('error', 'system', `配置 agyyolo 异常: ${err.message}`);
+  } finally {
+    setBusy(null);
   }
 }
 
@@ -760,7 +889,9 @@ function requestQuit() {
     if (typeof quitTimer.unref === 'function') quitTimer.unref();
     return;
   }
+  if (quitTimer) clearTimeout(quitTimer);
   if (fxTimer) clearInterval(fxTimer);
+  core.killActiveChildren();
   screen.destroy();
   process.exit(0);
 }
@@ -785,12 +916,12 @@ screen.key(['v', 'V'], () => {
 // 日志面板翻页：焦点始终在表格上，这里提供不切焦点也能回看日志的方式
 screen.key(['pageup'], () => {
   if (modalOpen) return;
-  log.scroll(-(log.height - 2));
+  log.scroll(-Math.max(1, (log.height || 10) - 2));
   screen.render();
 });
 screen.key(['pagedown'], () => {
   if (modalOpen) return;
-  log.scroll(log.height - 2);
+  log.scroll(Math.max(1, (log.height || 10) - 2));
   screen.render();
 });
 
@@ -816,10 +947,7 @@ table.key(['space'], () => { if (!modalOpen) updateSelected(); });
 // =========================================================================
 // 启动
 // =========================================================================
-// 渲染初始界面
-renderTools();
 table.focus();
-screen.render();
 fxTimer = setInterval(fxTick, 80);
 // 启动后加载环境信息并自动检测一次版本
 loadEnvironmentInfo();
