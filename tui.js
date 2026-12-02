@@ -21,7 +21,7 @@
 //   y       一键配置 agyyolo（写入 ~/.bashrc、~/.zshrc）
 //   e       导出日志到文件
 //   c       清空日志
-//   v       开关霓虹动效 / 3D 舞台
+//   v       开关右侧网络速率面板
 //   PgUp/PgDn  翻看日志面板
 //   q       退出程序（有任务进行中时需再按一次确认）
 
@@ -29,7 +29,7 @@ const blessed = require('blessed');
 const fs = require('fs');
 const path = require('path');
 const core = require('./lib/core');
-const scene = require('./lib/scene3d');
+const netstat = require('./lib/netstat');
 
 // =========================================================================
 // 提权检查
@@ -62,10 +62,12 @@ let modalOpen = false;        // 是否有弹窗（镜像源选择/添加工具�
 // 从而触发 'select item' 事件把 selectedIndex 打回 0，需要在同步期间忽略该事件。
 let syncingSelection = false;
 let quitTimer = null;         // 有任务进行中时按 q 的二次确认计时器
-let fxEnabled = true;         // 霓虹描边、标题渐变和右侧 3D 舞台
-let fxTimer = null;
+let netPanelEnabled = true;   // 右侧实时网络速率面板开关
+let netTimer = null;
+const NET_SAMPLE_MS = 1000;   // 网络速率采样周期（毫秒）
+const netMonitor = netstat.createNetMonitor();
+let netState = netMonitor.sample(); // 启动即采初始基线，首屏即可展示网卡名
 let lastLogLabel = ' 实时日志 ';
-let lastStageLabel = '';
 let envInfo = { node: null, npm: null, os: null, errors: [] }; // 环境检测结果
 const logLines = [];          // 纯文本日志行（用于导出，不含 blessed 颜色标签）
 const MAX_LOG_LINES = 5000;   // 导出用日志行数上限，超出后丢弃最旧的行
@@ -80,8 +82,8 @@ const screen = blessed.screen({
   autoPadding: true
 });
 
-// 布局常量：头部信息栏 5 行（含一条波形）、底部按键提示 2 行，中间由表格与日志瓜分
-const TABLE_TOP = 5;
+// 布局常量：头部信息栏 4 行、底部按键提示按终端宽度自适应，中间由表格与日志瓜分
+const TABLE_TOP = 4;
 const FOOTER_ITEMS = [
   '[r] 检测',
   '[↑↓] 选择',
@@ -94,17 +96,13 @@ const FOOTER_ITEMS = [
   '[y] 配置agyyolo',
   '[e] 导出日志',
   '[c] 清空日志',
-  '[v] 动效',
+  '[v] 网速面板',
   '[PgUp/PgDn] 翻日志',
   '[q] 退出'
 ];
 
 function displayWidth(str) {
-  let w = 0;
-  for (const ch of str) {
-    w += ch.codePointAt(0) > 0x7f ? 2 : 1;
-  }
-  return w;
+  return netstat.stringDisplayWidth(str);
 }
 
 function buildFooterText(screenWidth) {
@@ -143,25 +141,25 @@ function formatFooterMarkup(screenWidth) {
 
 // 表格高度按工具数量自适应：内置工具已有 20 个，固定 50% 分屏会让列表频繁滚动。
 // 窄终端下同时保证 footer 完整显示、日志区至少保留 3 行可见。
-function stageVisible() {
-  return fxEnabled && screen.width >= scene.STAGE_MIN_SCREEN;
+function netPanelVisible() {
+  return netPanelEnabled && screen.width >= netstat.PANEL_MIN_SCREEN;
 }
 
 function applyLayout() {
-  const showStage = stageVisible();
-  const right = showStage ? scene.STAGE_WIDTH : 0;
+  const showPanel = netPanelVisible();
+  const right = showPanel ? netstat.PANEL_WIDTH : 0;
   const footerHeight = getFooterHeight();
 
   header.right = right;
   table.right = right;
   log.right = right;
   log.bottom = footerHeight;
-  stage.bottom = footerHeight;
+  netPanel.bottom = footerHeight;
   footer.height = footerHeight;
   footer.setContent(formatFooterMarkup(screen.width));
 
-  if (showStage) stage.show();
-  else stage.hide();
+  if (showPanel) netPanel.show();
+  else netPanel.hide();
 
   const available = Math.max(6, screen.height - TABLE_TOP - footerHeight);
   const maxTable = Math.max(3, available - 3);
@@ -208,7 +206,7 @@ const table = blessed.listtable({
   align: 'left',
   tags: true,
   pad: 1,
-  // 不设 width:'100%'，否则会忽略 right，3D 舞台打开时表格会压到舞台上
+  // 不设 width:'100%'，否则会忽略 right，右侧速率面板打开时表格会压到面板上
   // 初始占位
   data: [
     ['#', '名称', '状态', '当前版本', '最新版本'],
@@ -252,21 +250,21 @@ const footer = blessed.box({
   style: { fg: '#c6d0db' }
 });
 
-// 右侧 3D 舞台。宽度不够时由 applyLayout() 隐藏，避免挤掉工具列表。
-const stage = blessed.box({
+// 右侧实时网络速率面板。终端宽度不足时自动隐藏并在顶部栏精简展示速率，避免挤掉工具列表。
+const netPanel = blessed.box({
   parent: screen,
   top: 0,
   right: 0,
   bottom: 2,
-  width: scene.STAGE_WIDTH,
+  width: netstat.PANEL_WIDTH,
   hidden: true,
   border: { type: 'line' },
-  label: ' 3D ',
+  label: ' 网络速率 ',
   tags: true,
-  style: { border: { fg: 'magenta' }, fg: 'white' }
+  style: { border: { fg: 'cyan' }, fg: 'white' }
 });
-// 点在 3D 舞台上时把焦点还给工具列表，避免方向键失效
-stage.on('click', () => table.focus());
+// 点在右侧面板上时把焦点还给工具列表，避免方向键失效
+netPanel.on('click', () => table.focus());
 
 // =========================================================================
 // 弹窗组件：镜像源选择列表 / 单行文本输入框
@@ -626,114 +624,97 @@ function exportLog() {
 }
 
 // =========================================================================
-// 环境信息 / 镜像源 —— 头部展示
+// 环境信息 / 镜像源 / 网络速率 —— 头部与右侧面板展示
 // =========================================================================
 function headerMeta() {
   const currentUrl = core.getCurrentRegistry();
   const registry = core.REGISTRIES.find(r => r.url === currentUrl);
   const registryName = registry ? registry.name : currentUrl;
   // 进行中的任务在头部常驻显示，避免用户对着没反应的界面反复按键
+  const statusPlain = busyTask ? `● ${busyTask}中...` : '● 就绪';
   const status = busyTask
-    ? `{yellow-fg}{bold}● ${escapeTags(busyTask)}中...{/}{/}`
-    : '{green-fg}{bold}● 就绪{/}{/}';
-  const meta =
-    `镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(envInfo.node || '未安装')}  npm: ${escapeTags(envInfo.npm || '未安装')}  |  ${escapeTags(envInfo.os || '')}`;
-  return { status, meta, registryName };
+    ? `{yellow-fg}{bold}${escapeTags(statusPlain)}{/}`
+    : '{green-fg}{bold}● 就绪{/}';
+  const nodeStr = envInfo.node || '未安装';
+  const npmStr = envInfo.npm || '未安装';
+  const osStr = envInfo.os || '';
+  const fullMetaPlain = `镜像源: ${registryName}  |  Node: ${nodeStr}  npm: ${npmStr}` + (osStr ? `  |  ${osStr}` : '');
+  const fullMeta =
+    `镜像源: {yellow-fg}${escapeTags(registryName)}{/}  |  Node: ${escapeTags(nodeStr)}  npm: ${escapeTags(npmStr)}` +
+    (osStr ? `  |  ${escapeTags(osStr)}` : '');
+  const compactMetaPlain = `源: ${registryName}  Node: ${envInfo.node || '-'}  npm: ${envInfo.npm || '-'}`;
+  const compactMeta =
+    `源: {yellow-fg}${escapeTags(registryName)}{/}  Node: ${escapeTags(envInfo.node || '-')}  npm: ${escapeTags(envInfo.npm || '-')}`;
+  return { status, statusPlain, fullMeta, fullMetaPlain, compactMeta, compactMetaPlain };
 }
 
-function waveform(width, t) {
-  const bars = '▁▂▃▄▅▆▇█';
-  const n = Math.max(8, Math.min(width, 64));
-  let out = ' ';
-  const boost = busyTask ? 2.2 : 1;
-  for (let i = 0; i < n; i++) {
-    const v = Math.sin(t * 3.1 * boost + i * 0.38) * 0.55 + Math.sin(t * 8.2 * boost + i * 0.17) * 0.45;
-    const idx = Math.max(0, Math.min(bars.length - 1, Math.floor(((v + 1) / 2) * bars.length)));
-    const hex = scene.hslHex((t * 80 + i * 9) % 360, 0.9, 0.58);
-    out += `{${hex}-fg}${bars[idx]}{/}`;
+function updateHeaderInfo(render = true) {
+  const { status, statusPlain, fullMeta, fullMetaPlain, compactMeta, compactMetaPlain } = headerMeta();
+  const showPanel = netPanelVisible();
+  const headerWidth = showPanel ? screen.width - netstat.PANEL_WIDTH : screen.width;
+  const innerWidth = Math.max(12, headerWidth - 2);
+
+  let line1 = ` {bold}{cyan-fg}AI Code Tool Updater{/}  ${status}  {green-fg}[ROOT]{/}`;
+  let line1Plain = ` AI Code Tool Updater  ${statusPlain}  [ROOT]`;
+
+  // 右侧面板隐藏（窄终端或手动关闭）时，若顶部有空间则在第一行精简展示下载/上传速度
+  if (!showPanel && netState && netState.available) {
+    const rxStr = netstat.formatSpeed(netState.rxSpeed);
+    const txStr = netstat.formatSpeed(netState.txSpeed);
+    const speedPlain = `  ↓ ${rxStr}  ↑ ${txStr}`;
+    const speedMarkup = `  {green-fg}↓ ${escapeTags(rxStr)}{/}  {yellow-fg}↑ ${escapeTags(txStr)}{/}`;
+    if (displayWidth(line1Plain + speedPlain) <= innerWidth) {
+      line1 += speedMarkup;
+    } else {
+      const noRootPlain = ` AI Code Tool Updater  ${statusPlain}`;
+      if (displayWidth(noRootPlain + speedPlain) <= innerWidth) {
+        line1 = ` {bold}{cyan-fg}AI Code Tool Updater{/}  ${status}${speedMarkup}`;
+      }
+    }
   }
-  return out;
-}
 
-function paintChrome(t) {
-  const { status, meta, registryName } = headerMeta();
-  const title = scene.gradientText('AI CODE TOOL UPDATER', t, 0);
-  const compact = stageVisible();
-  const headerWidth = compact ? screen.width - scene.STAGE_WIDTH : screen.width;
-  const innerWidth = Math.max(12, headerWidth - 4);
-  const line2 = compact
-    ? `源 {yellow-fg}${escapeTags(registryName)}{/}  Node ${escapeTags(envInfo.node || '-')}  npm ${escapeTags(envInfo.npm || '-')}`
-    : meta;
-  header.setContent(` ${title}  ${status}  {green-fg}[ROOT]{/}\n ${line2}\n${waveform(Math.min(innerWidth, 64), t)}`);
-  // 边框采用低饱和冷色区间缓慢呼吸过渡，避免全色相高速闪烁刺眼
-  const borderSpeed = busyTask ? 0.45 : 0.25;
-  const borderHue = 195 + Math.sin(t * borderSpeed) * 20;
-  const stageHue = 275 + Math.sin(t * borderSpeed + 1.2) * 20;
-  const border = scene.hslHex(borderHue, 0.45, 0.48);
-  header.style.border.fg = border;
-  table.style.border.fg = border;
-  log.style.border.fg = border;
-  stage.style.border.fg = scene.hslHex(stageHue, 0.45, 0.50);
-  const logLabel = busyTask ? ` 实时日志  ${busyTask} ` : ' 实时日志 ';
+  let line2;
+  if (displayWidth(' ' + fullMetaPlain) <= innerWidth) {
+    line2 = ' ' + fullMeta;
+  } else if (displayWidth(' ' + compactMetaPlain) <= innerWidth) {
+    line2 = ' ' + compactMeta;
+  } else {
+    line2 = ' ' + escapeTags(netstat.truncateDisplay(compactMetaPlain, Math.max(1, innerWidth - 1)));
+  }
+
+  header.setContent(`${line1}\n${line2}`);
+
+  const logLabel = busyTask ? ` 实时日志 (${busyTask}中) ` : ' 实时日志 ';
   if (logLabel !== lastLogLabel) {
     lastLogLabel = logLabel;
     log.setLabel(logLabel);
   }
+  if (render) screen.render();
 }
 
-function paintStage(t) {
-  if (!stageVisible()) return;
-  const cols = Math.max(8, scene.STAGE_WIDTH - 2);
-  const rows = Math.max(6, screen.height - getFooterHeight() - 2);
-  const tool = toolsData[selectedIndex];
-  const name = tool ? String(tool.name).replace(/[{}]/g, '').slice(0, 18) : '';
-  const label = busyTask ? ` BOOST ${name} ` : ` 3D ${name} `;
-  if (label !== lastStageLabel) {
-    lastStageLabel = label;
-    stage.setLabel(label);
-  }
-  stage.setContent(scene.renderFrame(cols, rows, t, { turbo: !!busyTask }));
+function paintNetPanel() {
+  if (!netPanelVisible()) return;
+  const cols = Math.max(8, netstat.PANEL_WIDTH - 2);
+  const rows = Math.max(4, screen.height - getFooterHeight() - 2);
+  netPanel.setContent(netstat.renderNetPanel(cols, rows, netState, { intervalSec: NET_SAMPLE_MS / 1000 }));
 }
 
-function fxTick() {
-  if (!fxEnabled || modalOpen) return;
-  try {
-    const t = (Date.now() - fxEpoch) / 1000;
-    paintChrome(t);
-    paintStage(t);
-    screen.render();
-  } catch (err) {
-    fxEnabled = false;
-    sendLog('error', 'system', `动效渲染失败，已关闭: ${err.message}`);
+function netTick() {
+  netState = netMonitor.sample();
+  if (modalOpen) return;
+  if (netPanelVisible()) {
+    paintNetPanel();
+  } else {
+    updateHeaderInfo(false);
   }
+  scheduleRender();
 }
 
-const fxEpoch = Date.now();
-
-function setFx(on) {
-  fxEnabled = on;
-  if (!on) {
-    header.style.border.fg = 'cyan';
-    table.style.border.fg = 'cyan';
-    log.style.border.fg = 'cyan';
-    stage.style.border.fg = 'magenta';
-    lastLogLabel = ' 实时日志 ';
-    log.setLabel(lastLogLabel);
-  }
+function setNetPanel(on) {
+  netPanelEnabled = on;
   applyLayout();
-  updateHeaderInfo();
-}
-
-function updateHeaderInfo() {
-  if (fxEnabled) {
-    fxTick();
-    return;
-  }
-  const { status, meta } = headerMeta();
-  header.setContent(
-    ` {bold}AI Code Tool Updater{/}  |  检测并更新 AI 编程 CLI 工具  |  {green-fg}[ROOT]{/}  |  ${status}\n` +
-    ` ${meta}`
-  );
+  updateHeaderInfo(false);
+  paintNetPanel();
   screen.render();
 }
 
@@ -759,6 +740,8 @@ function promptInput(label, initial) {
     promptBox.input(label, initial || '', (err, value) => {
       modalOpen = false;
       table.focus();
+      updateHeaderInfo(false);
+      paintNetPanel();
       screen.render();
       if (err || value == null) {
         resolve(null);
@@ -774,6 +757,8 @@ function closeRegistryList() {
   registryList.hide();
   modalOpen = false;
   table.focus();
+  updateHeaderInfo(false);
+  paintNetPanel();
   screen.render();
 }
 
@@ -890,7 +875,9 @@ function requestQuit() {
     return;
   }
   if (quitTimer) clearTimeout(quitTimer);
-  if (fxTimer) clearInterval(fxTimer);
+  if (netTimer) clearInterval(netTimer);
+  if (renderTimer) clearTimeout(renderTimer);
+  if (tableRenderTimer) clearTimeout(tableRenderTimer);
   core.killActiveChildren();
   screen.destroy();
   process.exit(0);
@@ -909,8 +896,14 @@ screen.key(['e', 'E'], () => { if (!modalOpen) exportLog(); });
 screen.key(['c', 'C'], () => { if (!modalOpen) clearLog(); });
 screen.key(['v', 'V'], () => {
   if (modalOpen) return;
-  setFx(!fxEnabled);
-  sendLog('info', 'system', fxEnabled ? '动效已打开：霓虹描边与 3D 舞台' : '动效已关闭');
+  setNetPanel(!netPanelEnabled);
+  if (!netPanelEnabled) {
+    sendLog('info', 'system', '已隐藏右侧网络速率面板（速率显示在顶部栏）');
+  } else if (screen.width < netstat.PANEL_MIN_SCREEN) {
+    sendLog('info', 'system', `右侧网络速率面板已开启（终端宽度不足 ${netstat.PANEL_MIN_SCREEN} 列，当前在顶部栏显示速率）`);
+  } else {
+    sendLog('info', 'system', '已显示右侧网络速率面板');
+  }
 });
 
 // 日志面板翻页：焦点始终在表格上，这里提供不切焦点也能回看日志的方式
@@ -925,9 +918,11 @@ screen.key(['pagedown'], () => {
   screen.render();
 });
 
-// 终端尺寸变化时重新分配表格与日志的高度
+// 终端尺寸变化时重新分配表格、日志与右侧面板的布局
 screen.on('resize', () => {
   applyLayout();
+  updateHeaderInfo(false);
+  paintNetPanel();
   screen.render();
 });
 
@@ -948,7 +943,11 @@ table.key(['space'], () => { if (!modalOpen) updateSelected(); });
 // 启动
 // =========================================================================
 table.focus();
-fxTimer = setInterval(fxTick, 80);
+applyLayout();
+updateHeaderInfo(false);
+paintNetPanel();
+screen.render();
+netTimer = setInterval(netTick, NET_SAMPLE_MS);
 // 启动后加载环境信息并自动检测一次版本
 loadEnvironmentInfo();
 checkVersions();
