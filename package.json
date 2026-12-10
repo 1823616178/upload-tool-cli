@@ -35,7 +35,9 @@
         "dsh",
         "minimax",
         "mcode",
-        "muse"
+        "muse",
+        "n",
+        "yarn"
     ],
     "author": "",
     "license": "MIT",

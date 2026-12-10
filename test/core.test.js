@@ -119,6 +119,24 @@ describe("config persistence and custom tools", () => {
             () => core.addCustomTool({ name: "Dup", pkg: "@anthropic-ai/claude-code", cmd: "mycmd" }),
             /已存在/,
         );
+        assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "n", cmd: "other-n" }), /已存在/);
+        assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "other-yarn", cmd: "yarn" }), /已存在/);
+
+        const allTools = core.getAllTools();
+        const nTool = allTools.find((t) => t.id === "n");
+        const yarnTool = allTools.find((t) => t.id === "yarn");
+        assert.ok(nTool);
+        assert.equal(nTool.pkg, "n");
+        assert.equal(nTool.cmd, "n");
+        assert.equal(nTool.versionArg, "--version");
+        assert.match(nTool.updateCmd, /^npm install -g n@latest --registry=/);
+
+        assert.ok(yarnTool);
+        assert.equal(yarnTool.pkg, "yarn");
+        assert.equal(yarnTool.cmd, "yarn");
+        assert.equal(yarnTool.versionArg, "--version");
+        assert.equal(yarnTool.checkCwd, os.tmpdir());
+        assert.match(yarnTool.updateCmd, /^npm install -g yarn@latest --registry=/);
 
         const added = core.addCustomTool({
             name: "My Tool",
@@ -213,6 +231,37 @@ describe("local version detection helpers", () => {
         assert.equal(res.installed, false);
         assert.equal(res.notFound, true);
     });
+
+    it("checkLocalVersion runs in checkCwd when existing and falls back if missing", async () => {
+        const binDir = path.join(tmpDir, "bin");
+        const checkDir = path.join(tmpDir, "check-cwd");
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.mkdirSync(checkDir, { recursive: true });
+
+        const script = path.join(binDir, "cwd-cli");
+        fs.writeFileSync(
+            script,
+            `#!/bin/sh\nif [ "$(pwd)" = "${fs.realpathSync(checkDir)}" ]; then echo 1.22.22; else echo 4.5.0; fi\n`,
+            { mode: 0o755 },
+        );
+        process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+
+        const resInCwd = await core.checkLocalVersion({
+            cmd: "cwd-cli",
+            versionArg: "--version",
+            checkCwd: checkDir,
+        });
+        assert.equal(resInCwd.installed, true);
+        assert.equal(resInCwd.normalizedVersion, "1.22.22");
+
+        const resMissingCwd = await core.checkLocalVersion({
+            cmd: "cwd-cli",
+            versionArg: "--version",
+            checkCwd: path.join(tmpDir, "does-not-exist"),
+        });
+        assert.equal(resMissingCwd.installed, true);
+        assert.equal(resMissingCwd.normalizedVersion, "4.5.0");
+    });
 });
 
 describe("execCommand", () => {
@@ -240,6 +289,23 @@ describe("execCommand", () => {
             () => core.execCommand(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeout: 80 }),
             /超时/,
         );
+    });
+
+    it("closes stdin and honors cwd option", async () => {
+        const cwdDir = makeTempDir("exec-cwd-");
+        try {
+            const out = await core.execCommand(
+                process.execPath,
+                [
+                    "-e",
+                    "process.stdin.on('end', () => { console.log(process.cwd()); }); process.stdin.resume();",
+                ],
+                { cwd: cwdDir, timeout: 2000 },
+            );
+            assert.equal(out.trim(), fs.realpathSync(cwdDir));
+        } finally {
+            fs.rmSync(cwdDir, { recursive: true, force: true });
+        }
     });
 });
 
