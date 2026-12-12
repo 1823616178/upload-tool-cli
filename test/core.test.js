@@ -132,12 +132,21 @@ describe("config persistence and custom tools", () => {
             () => core.addCustomTool({ name: "Dup", pkg: "other-playground", cmd: "playground" }),
             /已存在/,
         );
+        assert.throws(
+            () => core.addCustomTool({ name: "Dup", pkg: "@bytedance/doubao-cli", cmd: "other-doubao" }),
+            /已存在/,
+        );
+        assert.throws(
+            () => core.addCustomTool({ name: "Dup", pkg: "other-doubao", cmd: "doubao" }),
+            /已存在/,
+        );
 
         const allTools = core.getAllTools();
         const nTool = allTools.find((t) => t.id === "n");
         const yarnTool = allTools.find((t) => t.id === "yarn");
         const bohrTool = allTools.find((t) => t.id === "bohr");
         const playgroundTool = allTools.find((t) => t.id === "playground");
+        const doubaoTool = allTools.find((t) => t.id === "doubao");
         assert.ok(nTool);
         assert.equal(nTool.pkg, "n");
         assert.equal(nTool.cmd, "n");
@@ -169,6 +178,51 @@ describe("config persistence and custom tools", () => {
             "0.1.61",
         );
         assert.match(playgroundTool.updateCmd, /https:\/\/play\.bohrium\.com\/install\.sh/);
+
+        assert.ok(doubaoTool);
+        assert.equal(doubaoTool.pkg, "@bytedance/doubao-cli");
+        assert.equal(doubaoTool.cmd, "doubao");
+        assert.equal(doubaoTool.versionArg, "--version");
+        assert.equal(doubaoTool.updateTimeout, 35 * 60 * 1000);
+        assert.match(
+            doubaoTool.updateCmd,
+            /^npm install -g @bytedance\/doubao-cli@latest --registry=.* --foreground-scripts$/,
+        );
+
+        const directRootCmd = core.buildNpmHomePostinstallCmd(
+            doubaoTool,
+            core.NPM_REGISTRY,
+            "latest",
+            { uid: 0, user: null },
+        );
+        assert.equal(
+            directRootCmd,
+            `npm install -g @bytedance/doubao-cli@latest --registry=${core.NPM_REGISTRY} --foreground-scripts`,
+        );
+
+        const sudoCmd = core.buildNpmHomePostinstallCmd(
+            doubaoTool,
+            "https://registry.npmmirror.com/",
+            "latest",
+            {
+                uid: 0,
+                user: "alice",
+                userInfo: { user: "alice", uid: 1000, gid: 1000, home: "/home/alice" },
+            },
+        );
+        assert.match(sudoCmd, /^bash -c '/);
+        assert.match(sudoCmd, /--ignore-scripts/);
+        assert.match(sudoCmd, /registry\.npmmirror\.com/);
+        assert.match(sudoCmd, /scripts\/install\.cjs/);
+        assert.match(sudoCmd, /scripts\/run\.cjs/);
+        assert.match(sudoCmd, /1000:1000/);
+        assert.match(sudoCmd, /sudo -u .*alice.* -H env/);
+        // Verify generated command has valid shell syntax (outer sh + inner bash)
+        execFileSync("sh", ["-n", "-c", sudoCmd]);
+        const innerScript = execFileSync("sh", ["-c", `printf '%s' ${sudoCmd.slice("bash -c ".length)}`], {
+            encoding: "utf-8",
+        });
+        execFileSync("bash", ["-n", "-c", innerScript]);
 
         const added = core.addCustomTool({
             name: "My Tool",
@@ -685,6 +739,95 @@ describe("checkAllTools and checkEnvironment", () => {
         } finally {
             process.env.HOME = prevHome;
             if (prevSudo !== undefined) process.env.SUDO_USER = prevSudo;
+            core.resetCaches();
+        }
+    });
+
+    it("readHomeManifestVersion and checkLocalVersion detect Doubao runtime manifest safely", async () => {
+        const prevHome = process.env.HOME;
+        const prevSudo = process.env.SUDO_USER;
+        const prevXdg = process.env.XDG_DATA_HOME;
+        try {
+            process.env.HOME = tmpDir;
+            delete process.env.SUDO_USER;
+            delete process.env.XDG_DATA_HOME;
+            core.resetCaches();
+
+            const doubaoTool = core.TOOLS.find((t) => t.id === "doubao");
+            const currentDir = path.join(tmpDir, ".local", "share", "doubao_cli", "app", "current");
+            fs.mkdirSync(currentDir, { recursive: true });
+            fs.writeFileSync(
+                path.join(currentDir, "manifest.json"),
+                JSON.stringify({ schema_version: 1, target: "linux-x64", version: "2.40.2", entrypoint: "doubao" }),
+                "utf-8",
+            );
+            const runtimeBin = path.join(currentDir, "doubao");
+            fs.writeFileSync(runtimeBin, "#!/bin/sh\necho 2.40.2\n", { mode: 0o755 });
+
+            // Without `doubao` on PATH, manifest alone must NOT report installed
+            const emptyBin = path.join(tmpDir, "empty-bin");
+            fs.mkdirSync(emptyBin, { recursive: true });
+            process.env.PATH = emptyBin;
+            assert.equal(core.readHomeManifestVersion(doubaoTool), null);
+
+            // With `doubao` launcher on PATH (intentionally failing if executed to prove manifest fast-path)
+            const binDir = path.join(tmpDir, "bin");
+            fs.mkdirSync(binDir, { recursive: true });
+            fs.writeFileSync(path.join(binDir, "doubao"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+            process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+
+            const fromManifest = core.readHomeManifestVersion(doubaoTool);
+            assert.deepEqual(fromManifest, {
+                installed: true,
+                version: "2.40.2",
+                normalizedVersion: "2.40.2",
+            });
+
+            const checked = await core.checkLocalVersion(doubaoTool);
+            assert.deepEqual(checked, {
+                installed: true,
+                version: "2.40.2",
+                normalizedVersion: "2.40.2",
+            });
+
+            // XDG_DATA_HOME inside realHome is honored; outside realHome under sudo is ignored
+            const xdgDir = path.join(tmpDir, "xdg-data");
+            const xdgCurrent = path.join(xdgDir, "doubao_cli", "app", "current");
+            fs.mkdirSync(xdgCurrent, { recursive: true });
+            fs.writeFileSync(
+                path.join(xdgCurrent, "manifest.json"),
+                JSON.stringify({ version: "2.41.0" }),
+                "utf-8",
+            );
+            fs.writeFileSync(path.join(xdgCurrent, "doubao"), "#!/bin/sh\n", { mode: 0o755 });
+            assert.equal(
+                core.readHomeManifestVersion(doubaoTool, { xdgDataHome: xdgDir, realHome: tmpDir })?.version,
+                "2.41.0",
+            );
+            assert.equal(
+                core.readHomeManifestVersion(doubaoTool, {
+                    uid: 0,
+                    user: "alice",
+                    realHome: tmpDir,
+                    xdgDataHome: "/root/.local/share",
+                })?.version,
+                "2.40.2",
+            );
+
+            // Non-executable runtime binary invalidates manifest read and falls back to command
+            fs.chmodSync(runtimeBin, 0o644);
+            assert.equal(core.readHomeManifestVersion(doubaoTool), null);
+
+            fs.writeFileSync(path.join(binDir, "doubao"), "#!/bin/sh\necho 'doubao 2.42.0'\n", { mode: 0o755 });
+            const fallback = await core.checkLocalVersion(doubaoTool);
+            assert.equal(fallback.installed, true);
+            assert.equal(fallback.normalizedVersion, "2.42.0");
+        } finally {
+            process.env.HOME = prevHome;
+            if (prevSudo !== undefined) process.env.SUDO_USER = prevSudo;
+            else delete process.env.SUDO_USER;
+            if (prevXdg !== undefined) process.env.XDG_DATA_HOME = prevXdg;
+            else delete process.env.XDG_DATA_HOME;
             core.resetCaches();
         }
     });
