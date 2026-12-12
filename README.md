@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- 自动检测 22 个 AI 编程与开发 CLI 工具的本地版本与远端最新版本
+- 自动检测 23 个 AI 编程与开发 CLI 工具的本地版本与远端最新版本
 - 一键安装未安装的工具、一键更新可更新的工具（或单独安装/更新选中项）
 - 支持切换 npm 镜像源（官方源 / 淘宝镜像源），切换后立即用于检测与安装
 - 支持添加/移除自定义工具（任意 npm 包 + CLI 命令名）
@@ -18,7 +18,7 @@
 - 实时网络速率监控：宽终端右侧常驻显示当前下载速度、上传速度、会话峰值、累计流量与实时速率柱状图（自动识别物理网卡，避免 Docker 网桥/TUN 重复计数）；窄终端或按 `v` 隐藏侧栏时在顶部栏精简展示实时速率
 - 纯终端运行，无需 X11 / Wayland 桌面环境
 
-支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、CNB CLI (cnb)、Qwen Code、Gemini CLI、Grok CLI (grok)、Google Antigravity CLI (agy)、AtomCode、Qoder CLI (qodercli)、Qoder CLI CN (qoderclicn)、MiMo Code (mimo)、Cursor CLI (cursor-agent)、Command Code (command-code)、Cline CLI (cline)、DeepSeek Harness (dsh)、MiniMax Code (mcode)、Muse Code (muse)、n、Yarn，以及任意用户自定义的 npm 包工具。
+支持工具：Kimi Code、Claude Code、OpenAI Codex、OpenCode、CodeBuddy、CNB CLI (cnb)、Qwen Code、Gemini CLI、Grok CLI (grok)、Google Antigravity CLI (agy)、AtomCode、Qoder CLI (qodercli)、Qoder CLI CN (qoderclicn)、MiMo Code (mimo)、Cursor CLI (cursor-agent)、Command Code (command-code)、Cline CLI (cline)、DeepSeek Harness (dsh)、MiniMax Code (mcode)、Muse Code (muse)、n、Yarn、Bohrium CLI (玻尔科学，bohr)，以及任意用户自定义的 npm 包工具。
 
 > `n`（Node.js 版本管理）与 `Yarn` 均按 npm 全局包（`npm install -g`）方式检测与更新。
 

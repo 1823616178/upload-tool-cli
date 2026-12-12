@@ -16,6 +16,7 @@ describe("version parsing and comparison", () => {
     it("extractVersionNumber handles prefixes, suffixes, trailing punctuation, and build metadata", () => {
         assert.equal(core.extractVersionNumber("2.1.201 (Claude Code)"), "2.1.201");
         assert.equal(core.extractVersionNumber("codex-cli 0.142.5"), "0.142.5");
+        assert.equal(core.extractVersionNumber("bohr version 2.10.0"), "2.10.0");
         assert.equal(core.extractVersionNumber("v1.2.3."), "1.2.3");
         assert.equal(core.extractVersionNumber("0.2.1-rc.2"), "0.2.1-rc.2");
         assert.equal(core.extractVersionNumber("1.2.3.4"), "1.2.3.4");
@@ -122,10 +123,16 @@ describe("config persistence and custom tools", () => {
         );
         assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "n", cmd: "other-n" }), /已存在/);
         assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "other-yarn", cmd: "yarn" }), /已存在/);
+        assert.throws(
+            () => core.addCustomTool({ name: "Dup", pkg: "@dptech-corp/bohr-cli", cmd: "other-bohr" }),
+            /已存在/,
+        );
+        assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "other-bohr", cmd: "bohr" }), /已存在/);
 
         const allTools = core.getAllTools();
         const nTool = allTools.find((t) => t.id === "n");
         const yarnTool = allTools.find((t) => t.id === "yarn");
+        const bohrTool = allTools.find((t) => t.id === "bohr");
         assert.ok(nTool);
         assert.equal(nTool.pkg, "n");
         assert.equal(nTool.cmd, "n");
@@ -138,6 +145,12 @@ describe("config persistence and custom tools", () => {
         assert.equal(yarnTool.versionArg, "--version");
         assert.equal(yarnTool.checkCwd, os.tmpdir());
         assert.match(yarnTool.updateCmd, /^npm install -g yarn@latest --registry=/);
+
+        assert.ok(bohrTool);
+        assert.equal(bohrTool.pkg, "@dptech-corp/bohr-cli");
+        assert.equal(bohrTool.cmd, "bohr");
+        assert.equal(bohrTool.versionArg, "--version");
+        assert.match(bohrTool.updateCmd, /^npm install -g @dptech-corp\/bohr-cli@latest --registry=/);
 
         const added = core.addCustomTool({
             name: "My Tool",

@@ -3,7 +3,7 @@
 // 基于 blessed 的终端 UI，用于检测和更新 AI 编码 CLI 工具
 // (Kimi / Claude / Codex / OpenCode / CodeBuddy / CNB CLI / Qwen / Gemini / Grok /
 //  Antigravity / AtomCode / Qoder CLI / MiMo / Cursor / Command Code /
-//  Cline / DeepSeek dsh / MiniMax Code / Muse / n / Yarn)。
+//  Cline / DeepSeek dsh / MiniMax Code / Muse / n / Yarn / Bohrium (bohr))。
 //
 // 运行方式（需要 root 权限，全局 npm 安装依赖）：
 //   sudo node tui.js
@@ -139,7 +139,7 @@ function formatFooterMarkup(screenWidth) {
   });
 }
 
-// 表格高度按工具数量自适应：内置工具已有 22 个，固定 50% 分屏会让列表频繁滚动。
+// 表格高度按工具数量自适应：内置工具已有 23 个，固定 50% 分屏会让列表频繁滚动。
 // 窄终端下同时保证 footer 完整显示、日志区至少保留 3 行可见。
 function netPanelVisible() {
   return netPanelEnabled && screen.width >= netstat.PANEL_MIN_SCREEN;
