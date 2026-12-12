@@ -128,11 +128,16 @@ describe("config persistence and custom tools", () => {
             /已存在/,
         );
         assert.throws(() => core.addCustomTool({ name: "Dup", pkg: "other-bohr", cmd: "bohr" }), /已存在/);
+        assert.throws(
+            () => core.addCustomTool({ name: "Dup", pkg: "other-playground", cmd: "playground" }),
+            /已存在/,
+        );
 
         const allTools = core.getAllTools();
         const nTool = allTools.find((t) => t.id === "n");
         const yarnTool = allTools.find((t) => t.id === "yarn");
         const bohrTool = allTools.find((t) => t.id === "bohr");
+        const playgroundTool = allTools.find((t) => t.id === "playground");
         assert.ok(nTool);
         assert.equal(nTool.pkg, "n");
         assert.equal(nTool.cmd, "n");
@@ -151,6 +156,19 @@ describe("config persistence and custom tools", () => {
         assert.equal(bohrTool.cmd, "bohr");
         assert.equal(bohrTool.versionArg, "--version");
         assert.match(bohrTool.updateCmd, /^npm install -g @dptech-corp\/bohr-cli@latest --registry=/);
+
+        assert.ok(playgroundTool);
+        assert.equal(playgroundTool.type, "script");
+        assert.equal(playgroundTool.cmd, "playground");
+        assert.equal(playgroundTool.versionArg, "--version");
+        assert.equal(playgroundTool.versionSourceUrl, "https://play.bohrium.com/install.sh");
+        assert.equal(
+            'PACKAGE_URL="https://play.bohrium.com/packages/paper2arm-playground-cli-0.1.61.tgz"'.match(
+                playgroundTool.versionSourceRe,
+            )?.[1],
+            "0.1.61",
+        );
+        assert.match(playgroundTool.updateCmd, /https:\/\/play\.bohrium\.com\/install\.sh/);
 
         const added = core.addCustomTool({
             name: "My Tool",
