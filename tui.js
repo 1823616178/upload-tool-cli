@@ -18,7 +18,7 @@
 //   n       添加自定义工具（npm 包）
 //   x       移除当前选中的自定义工具
 //   m       切换 npm 镜像源
-//   y       一键配置 agyyolo（写入 ~/.bashrc、~/.zshrc）
+//   y       一键配置 agyyolo（创建 /usr/bin/agyyolo 命令并写入 ~/.bashrc、~/.zshrc）
 //   e       导出日志到文件
 //   c       清空日志
 //   v       开关右侧网络速率面板
@@ -838,21 +838,31 @@ async function removeSelectedCustomTool() {
   sendLog('info', 'system', `已移除自定义工具: ${tool.name}`);
 }
 
-// 一键将 agyyolo（agy --dangerously-skip-permissions）配置到 ~/.bashrc、~/.zshrc
+// 一键配置 agyyolo（agy --dangerously-skip-permissions）：
+// 创建 /usr/bin/agyyolo 全局命令，并同步写入 ~/.bashrc、~/.zshrc
 async function installAgyyoloFlow() {
   if (modalOpen || rejectIfBusy('配置 agyyolo')) return;
   setBusy('配置');
   sendLog('start', 'system', '正在检测 agy 是否安装...');
   try {
     const result = await core.installAgyyolo();
-    if (!result.success) {
+    if (!result.agyFound) {
       sendLog('error', 'system', result.message || 'agyyolo 配置失败');
       return;
     }
     for (const item of result.results) {
-      sendLog(item.ok ? 'success' : 'error', 'system', `[${item.ok ? 'OK' : 'FAIL'}] ${item.profile} - ${item.reason}`);
+      const target = item.target || item.profile;
+      sendLog(item.ok ? 'success' : 'error', 'system', `[${item.ok ? 'OK' : 'FAIL'}] ${target} - ${item.reason}`);
     }
-    sendLog('success', 'system', 'agyyolo 配置完成，请重新打开终端或执行 source ~/.bashrc（或 ~/.zshrc）后使用。');
+    const binPath = result.binPath || core.AGYYOLO_BIN_PATH;
+    const binItem = result.results.find((item) => item.type === 'bin');
+    if (result.success) {
+      sendLog('success', 'system', `agyyolo 配置完成，已创建全局命令 ${binPath} 并同步写入 shell 配置，可直接在终端运行 agyyolo。`);
+    } else if (binItem && binItem.ok) {
+      sendLog('error', 'system', `agyyolo 全局命令 ${binPath} 已就绪，但部分 shell 配置写入失败，请查看上方日志。`);
+    } else {
+      sendLog('error', 'system', `agyyolo 全局命令 ${binPath} 创建失败，请查看上方日志。`);
+    }
   } catch (err) {
     sendLog('error', 'system', `配置 agyyolo 异常: ${err.message}`);
   } finally {

@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const http = require("node:http");
+const { execFileSync } = require("node:child_process");
 
 const core = require("../lib/core");
 
@@ -378,6 +379,140 @@ describe("installAgyyoloToProfile", () => {
         assert.equal(second.ok, true);
         assert.equal(second.reason, "已存在，跳过");
         assert.equal(fs.readFileSync(rcPath, "utf-8"), content);
+    });
+});
+
+describe("installAgyyoloToBin and installAgyyolo", () => {
+    let tmpDir;
+    let prevPath;
+
+    beforeEach(() => {
+        tmpDir = makeTempDir();
+        prevPath = process.env.PATH;
+    });
+
+    afterEach(() => {
+        process.env.PATH = prevPath;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("defaults global command path to /usr/bin/agyyolo", () => {
+        assert.equal(core.AGYYOLO_BIN_PATH, "/usr/bin/agyyolo");
+    });
+
+    it("creates executable wrapper idempotently, fixes permissions, and forwards arguments", () => {
+        const mockBinDir = path.join(tmpDir, "mock-bin");
+        const usrBinDir = path.join(tmpDir, "usr-bin");
+        fs.mkdirSync(mockBinDir, { recursive: true });
+
+        // 创建一个记录所有入参的模拟 agy 命令
+        const mockAgy = path.join(mockBinDir, "agy");
+        fs.writeFileSync(
+            mockAgy,
+            '#!/bin/sh\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\n',
+            { mode: 0o755 }
+        );
+
+        const agyyoloPath = path.join(usrBinDir, "agyyolo");
+        const first = core.installAgyyoloToBin(agyyoloPath);
+        assert.equal(first.ok, true);
+        assert.equal(first.reason, "已创建");
+        assert.equal(fs.statSync(agyyoloPath).mode & 0o777, 0o755);
+
+        // 真正执行生成的 agyyolo 脚本，验证 --dangerously-skip-permissions 及带空格参数被完整透传
+        const out = execFileSync(agyyoloPath, ["chat", "hello world", "--model=fast"], {
+            encoding: "utf-8",
+            env: { ...process.env, PATH: `${mockBinDir}${path.delimiter}${prevPath}` },
+        });
+        assert.equal(out, "[--dangerously-skip-permissions]\n[chat]\n[hello world]\n[--model=fast]\n");
+
+        // 幂等性验证
+        const second = core.installAgyyoloToBin(agyyoloPath);
+        assert.equal(second.ok, true);
+        assert.equal(second.reason, "已存在，跳过");
+
+        // 权限被改为不可执行时自动修正回 0755
+        fs.chmodSync(agyyoloPath, 0o644);
+        const third = core.installAgyyoloToBin(agyyoloPath);
+        assert.equal(third.ok, true);
+        assert.equal(third.reason, "已存在，已修正执行权限");
+        assert.equal(fs.statSync(agyyoloPath).mode & 0o777, 0o755);
+    });
+
+    it("refuses to overwrite unrelated files, directories, or broken symlinks", () => {
+        const unrelated = path.join(tmpDir, "agyyolo-other");
+        fs.writeFileSync(unrelated, "#!/bin/sh\necho something else\n", { mode: 0o755 });
+        const otherRes = core.installAgyyoloToBin(unrelated);
+        assert.equal(otherRes.ok, false);
+        assert.match(otherRes.reason, /未覆盖/);
+
+        const dirPath = path.join(tmpDir, "agyyolo-dir");
+        fs.mkdirSync(dirPath);
+        const dirRes = core.installAgyyoloToBin(dirPath);
+        assert.equal(dirRes.ok, false);
+        assert.match(dirRes.reason, /目录/);
+
+        const brokenLink = path.join(tmpDir, "agyyolo-broken");
+        fs.symlinkSync(path.join(tmpDir, "does-not-exist"), brokenLink);
+        const brokenRes = core.installAgyyoloToBin(brokenLink);
+        assert.equal(brokenRes.ok, false);
+        assert.match(brokenRes.reason, /失效的软链接/);
+
+        const validTarget = path.join(tmpDir, "real-agyyolo");
+        fs.writeFileSync(validTarget, core.AGYYOLO_BIN_SCRIPT, { mode: 0o755 });
+        const validLink = path.join(tmpDir, "agyyolo-link");
+        fs.symlinkSync(validTarget, validLink);
+        const linkRes = core.installAgyyoloToBin(validLink);
+        assert.equal(linkRes.ok, true);
+        assert.match(linkRes.reason, /软链接/);
+    });
+
+    it("installs both global bin command and shell profiles in installAgyyolo", async () => {
+        const mockBinDir = path.join(tmpDir, "mock-bin");
+        fs.mkdirSync(mockBinDir, { recursive: true });
+        fs.writeFileSync(path.join(mockBinDir, "agy"), "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 });
+        process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+
+        const binPath = path.join(tmpDir, "usr-bin", "agyyolo");
+        const bashrc = path.join(tmpDir, ".bashrc");
+        const zshrc = path.join(tmpDir, ".zshrc");
+
+        const res = await core.installAgyyolo({ binPath, profiles: [bashrc, zshrc] });
+        assert.equal(res.success, true);
+        assert.equal(res.agyFound, true);
+        assert.equal(res.binPath, binPath);
+        assert.equal(res.results.length, 3);
+        assert.equal(res.results[0].type, "bin");
+        assert.equal(res.results[0].target, binPath);
+        assert.equal(res.results[0].ok, true);
+        assert.equal(res.results[1].type, "profile");
+        assert.equal(res.results[2].type, "profile");
+        assert.equal(fs.existsSync(binPath), true);
+        assert.match(fs.readFileSync(bashrc, "utf-8"), /agyyolo\(\)/);
+        assert.match(fs.readFileSync(zshrc, "utf-8"), /agyyolo\(\)/);
+
+        // 当全局命令路径冲突时，返回 success=false 并保留失败项详情
+        const conflictBin = path.join(tmpDir, "conflict-bin");
+        fs.writeFileSync(conflictBin, "#!/bin/sh\necho custom\n");
+        const partial = await core.installAgyyolo({ binPath: conflictBin, profiles: [bashrc] });
+        assert.equal(partial.agyFound, true);
+        assert.equal(partial.success, false);
+        assert.equal(partial.results[0].ok, false);
+        assert.equal(partial.results[1].ok, true);
+    });
+
+    it("reports agyFound=false when agy is unavailable", async () => {
+        const emptyDir = path.join(tmpDir, "empty-bin");
+        fs.mkdirSync(emptyDir, { recursive: true });
+        process.env.PATH = emptyDir;
+
+        const res = await core.installAgyyolo({
+            binPath: path.join(tmpDir, "usr-bin", "agyyolo"),
+            profiles: [path.join(tmpDir, ".bashrc")],
+        });
+        assert.equal(res.success, false);
+        assert.equal(res.agyFound, false);
+        assert.deepEqual(res.results, []);
     });
 });
 
